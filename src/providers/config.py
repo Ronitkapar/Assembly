@@ -5,7 +5,8 @@ sizes, and rate limits. Fails loudly (FileNotFoundError / ValueError /
 pydantic ValidationError) on unknown families, missing fields, a missing
 file, or a half-migrated shape — a misconfigured catalog must never silently
 route to the wrong model. Missing or stale quota metadata keeps a provider
-visible for key setup but excludes it from routing.
+visible for key setup but excludes it from routing. A single request can
+accept a verification date that is too old, and nothing else.
 
 Shape (one shape only — no legacy aliases):
   providers.<id>: quota_source + quota_last_verified
@@ -20,6 +21,7 @@ stays available, but the affected provider is excluded from routing.
 """
 
 import sys
+from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -55,9 +57,24 @@ KNOWN_BASES = frozenset({"openai-compatible", "google-genai", "huggingface"})
 
 
 # Quota evidence must be refreshed before a release/demo. Metadata older
-# than this window is treated as stale and is never used for routing or
-# capacity estimates, even if numeric values remain in the YAML.
+# than this window is treated as stale and is not used for routing or
+# capacity estimates, even if numeric values remain in the YAML. The one
+# exception is a single request whose user accepted the old date.
 QUOTA_METADATA_MAX_AGE_DAYS = 14
+
+#: Readiness states shared by config, router, and freshness reporting.
+STATE_FRESH = "fresh"
+STATE_STALE = "stale"
+STATE_MISSING = "missing"
+STATE_INVALID = "invalid"
+STATE_INCOMPLETE = "incomplete"
+STATE_DISABLED = "disabled"
+METADATA_FAILURE_STATES: tuple[str, ...] = (
+    STATE_STALE,
+    STATE_MISSING,
+    STATE_INVALID,
+    STATE_INCOMPLETE,
+)
 
 
 class LimitsNotFilledError(ValueError):
@@ -218,18 +235,50 @@ class ModelsConfig(BaseModel):
         return self.model_spec(provider_id, model_id).scope
 
 
+def _quota_source_is_documented(source: str | None) -> bool:
+    """True when quota_source is an HTTPS URL or documented dashboard location."""
+    if source is None:
+        return False
+    stripped = source.strip()
+    return stripped.startswith("https://") or stripped.lower().startswith(
+        ("ai studio:", "dashboard:", "provider console:")
+    )
+
+
+def safe_quota_expiry(
+    verified: date, max_age_days: int = QUOTA_METADATA_MAX_AGE_DAYS
+) -> date | None:
+    """Expiry date when representable; None for extreme dates."""
+    try:
+        return verified + timedelta(days=max_age_days)
+    except OverflowError:
+        return None
+
+
+def quota_age_days(spec: ProviderSpec, *, today: date | None = None) -> int | None:
+    """Days since the last quota check; None without one or for a future date."""
+    if spec.quota_last_verified is None:
+        return None
+    days = ((today or date.today()) - spec.quota_last_verified).days
+    return days if days >= 0 else None
+
+
 def quota_metadata_issue(
     provider_id: str,
     spec: ProviderSpec,
     *,
     today: date | None = None,
     max_age_days: int = QUOTA_METADATA_MAX_AGE_DAYS,
+    accept_stale: bool = False,
 ) -> str | None:
     """Return why enabled provider quota metadata is not safe to plan with.
 
     Metadata is valid only when a source URL/location and verification date
     are present, recent, and not in the future, and required quota fields are
     filled for every model. Disabled providers are intentionally not gated.
+
+    ``accept_stale`` leaves out the age check and nothing else. It is only for
+    a request whose user accepted the old verification date.
     """
     if not spec.enabled or not spec.models:
         return None
@@ -238,11 +287,7 @@ def quota_metadata_issue(
         return f"QUOTA METADATA MISSING for provider {provider_id!r}: add quota_source"
     if spec.quota_last_verified is None:
         return f"QUOTA METADATA MISSING for provider {provider_id!r}: add quota_last_verified"
-    source = spec.quota_source.strip()
-    if not (
-        source.startswith("https://")
-        or source.lower().startswith(("ai studio:", "dashboard:", "provider console:"))
-    ):
+    if not _quota_source_is_documented(spec.quota_source):
         return (
             f"QUOTA METADATA INVALID for provider {provider_id!r}: "
             "quota_source must be an HTTPS URL or a documented dashboard location"
@@ -252,8 +297,8 @@ def quota_metadata_issue(
             f"QUOTA METADATA INVALID for provider {provider_id!r}: "
             "quota_last_verified is in the future"
         )
-    expires_on = spec.quota_last_verified + timedelta(days=max_age_days)
-    if current_date > expires_on:
+    expires_on = safe_quota_expiry(spec.quota_last_verified, max_age_days)
+    if not accept_stale and expires_on is not None and current_date > expires_on:
         return (
             f"QUOTA METADATA STALE for provider {provider_id!r}: verified "
             f"{spec.quota_last_verified.isoformat()}, maximum age {max_age_days} days; "
@@ -276,16 +321,94 @@ def quota_metadata_issue(
     return None
 
 
+def only_quota_age_expired(
+    provider_id: str,
+    spec: ProviderSpec,
+    *,
+    today: date | None = None,
+    max_age_days: int = QUOTA_METADATA_MAX_AGE_DAYS,
+) -> bool:
+    """True when an expired verification date is all that blocks the provider.
+
+    The state alone does not say so: a provider with an old date and unknown
+    limits is reported as stale too, because the date is checked first.
+    """
+    current_date = today or date.today()
+    if (
+        quota_metadata_issue(
+            provider_id, spec, today=current_date, max_age_days=max_age_days
+        )
+        is None
+    ):
+        return False
+    return (
+        quota_metadata_issue(
+            provider_id,
+            spec,
+            today=current_date,
+            max_age_days=max_age_days,
+            accept_stale=True,
+        )
+        is None
+    )
+
+
+def classify_provider_limits_state(
+    spec: ProviderSpec,
+    issue: str | None,
+    *,
+    today: date | None = None,
+    max_age_days: int = QUOTA_METADATA_MAX_AGE_DAYS,
+) -> str:
+    """Classify a provider's quota-metadata readiness in shared policy order."""
+    if not spec.enabled:
+        return STATE_DISABLED
+    if issue is None:
+        return STATE_FRESH
+    current_date = today or date.today()
+    if (
+        not spec.quota_source
+        or not spec.quota_source.strip()
+        or spec.quota_last_verified is None
+    ):
+        return STATE_MISSING
+    if not _quota_source_is_documented(spec.quota_source):
+        return STATE_INVALID
+    if spec.quota_last_verified > current_date:
+        return STATE_INVALID
+    expires_on = safe_quota_expiry(spec.quota_last_verified, max_age_days)
+    if expires_on is not None and current_date > expires_on:
+        return STATE_STALE
+    return STATE_INCOMPLETE
+
+
+def format_metadata_exclusion_summary(
+    excluded_by_state: Mapping[str, Sequence[str]],
+) -> str:
+    """Format excluded providers grouped by failure state in canonical order."""
+    parts: list[str] = []
+    for state in METADATA_FAILURE_STATES:
+        names = list(excluded_by_state.get(state) or ())
+        if names:
+            parts.append(f"{state}: {', '.join(names)}")
+    return "; ".join(parts)
+
+
 def validate_provider_limits(
     provider_id: str,
     spec: ProviderSpec,
     *,
     today: date | None = None,
     max_age_days: int = QUOTA_METADATA_MAX_AGE_DAYS,
+    accept_stale: bool = False,
 ) -> None:
     """Raise LimitsNotFilledError unless quota metadata is complete and fresh."""
     issue = quota_metadata_issue(
-        provider_id, spec, today=today, max_age_days=max_age_days
+        provider_id,
+        spec,
+        today=today,
+        max_age_days=max_age_days,
+        accept_stale=accept_stale,
     )
     if issue:
         raise LimitsNotFilledError(issue)
@@ -297,6 +420,7 @@ def provider_limits_issue(
     *,
     today: date | None = None,
     max_age_days: int = QUOTA_METADATA_MAX_AGE_DAYS,
+    accept_stale: bool = False,
 ) -> str | None:
     """Return a safe, actionable reason a provider cannot be routed.
 
@@ -306,7 +430,11 @@ def provider_limits_issue(
     """
     try:
         validate_provider_limits(
-            provider_id, spec, today=today, max_age_days=max_age_days
+            provider_id,
+            spec,
+            today=today,
+            max_age_days=max_age_days,
+            accept_stale=accept_stale,
         )
     except LimitsNotFilledError as exc:
         return str(exc)

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { BrandOrbMark } from "@/components/brand-orb-mark";
 import { ArrowUpRight } from "lucide-react";
+import { ASSEMBLY_REPOSITORY } from "@/lib/public-site";
 
 export function LandingFooter() {
   const scrollToTop = () => {
@@ -42,16 +43,28 @@ export function LandingFooter() {
               </a>
             </div>
             <div className="assembly-rich-footer-maintainer">
-              <span>Maintainer</span>
-              <a
-                href="https://portfolio-blue-five-15.vercel.app/"
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label="Visit Piyush Barua's portfolio"
-              >
-                Piyush Barua
-                <ArrowUpRight className="size-3" aria-hidden="true" />
-              </a>
+              <span>Maintainers</span>
+              <div className="assembly-rich-footer-maintainer-names">
+                <a
+                  href="https://portfolio-blue-five-15.vercel.app/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="Visit Piyush Barua's portfolio"
+                >
+                  Piyush Barua
+                  <ArrowUpRight className="size-3" aria-hidden="true" />
+                </a>
+                <span aria-hidden="true">·</span>
+                <a
+                  href="https://shraoshi-2006.github.io/pp/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="Visit Shraoshi Basak's portfolio"
+                >
+                  Shraoshi Basak
+                  <ArrowUpRight className="size-3" aria-hidden="true" />
+                </a>
+              </div>
             </div>
           </div>
 
@@ -77,7 +90,7 @@ export function LandingFooter() {
               </li>
               <li>
                 <Link href="/#get-started" className="assembly-rich-footer-link">
-                  Brand orbs orbit
+                  Intro animation
                 </Link>
               </li>
               <li>
@@ -89,6 +102,17 @@ export function LandingFooter() {
                 <Link href="/contributors" className="assembly-rich-footer-link">
                   Contributors
                 </Link>
+              </li>
+              <li>
+                <a
+                  href={ASSEMBLY_REPOSITORY}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="assembly-rich-footer-link"
+                >
+                  GitHub repository
+                  <ArrowUpRight className="size-3" aria-hidden="true" />
+                </a>
               </li>
             </ul>
           </div>
@@ -113,8 +137,8 @@ export function LandingFooter() {
                 </Link>
               </li>
               <li>
-                <Link href="/get-started" className="assembly-rich-footer-link">
-                  Local Key Vault
+                <Link href="/privacy" className="assembly-rich-footer-link">
+                  Browser Key Storage
                 </Link>
               </li>
             </ul>

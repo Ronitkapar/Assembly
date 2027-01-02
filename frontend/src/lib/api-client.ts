@@ -20,6 +20,13 @@ export interface CatalogProvider {
   enabled: boolean
   limits_ready: boolean
   limits_issue?: string | null
+  quota_source?: string | null
+  quota_last_verified?: string | null
+  quota_stale_after_days?: number
+  /** Days since the last quota check, by the server's calendar. */
+  quota_age_days?: number | null
+  /** The old date is the only problem, so the user may accept these limits for one run. */
+  stale_quota_overridable?: boolean
   key_url: string
   privacy_note?: string | null
   key_steps?: string[] | null
@@ -35,6 +42,61 @@ export interface Catalog {
   minimum_families?: number
   recommended_families?: number
   sensitive_signup_fallback?: string
+}
+
+/** Quota-metadata freshness shapes (GET /api/providers/freshness). */
+export interface ProviderVerificationCapabilities {
+  key_validation: boolean
+  model_discovery: boolean
+  quota_evidence: string
+  observable_quota_fields: string[]
+  manual_confirmation?: string | null
+}
+
+export interface FreshnessProvider {
+  provider_id: string
+  enabled: boolean
+  state: string
+  routable: boolean
+  quota_source?: string | null
+  quota_last_verified?: string | null
+  stale_after_days: number
+  expires_on?: string | null
+  issue?: string | null
+  capabilities: ProviderVerificationCapabilities
+}
+
+export interface FreshnessSchedulerStatus {
+  running: boolean
+  refresh_interval_hours: number
+  refresh_jitter: number
+  sweep_count: number
+  last_sweep_at?: string | null
+}
+
+export interface FreshnessReport {
+  checked_at: string
+  /** Server calendar date the states were classified with (ISO date) —
+   * the authoritative comparison date for expiry re-checks, never the
+   * browser's local clock. Optional so older cached snapshots keep
+   * rendering when it is absent. */
+  classified_on?: string | null
+  /** Absolute UTC instant (ISO 8601) of the server's first midnight
+   * after the snapshot's classification date — the boundary at which
+   * the backend's classification day flips past the classified day.
+   * Derived from classified_on (not the request clock) and resolved
+   * with the server's own timezone rules at the target instant
+   * (DST-safe), so the panel compares a server-anchored clock against
+   * this instant instead of re-deriving the boundary from a UTC
+   * offset that can go stale across a DST transition. A response that
+   * crossed the server's midnight mid-flight carries an
+   * already-passed boundary, meaning "re-check now". Optional so older
+   * cached snapshots keep rendering when it is absent (the component
+   * falls back to an elapsed estimate). */
+  next_midnight_utc?: string | null
+  stale_providers: string[]
+  providers: FreshnessProvider[]
+  scheduler: FreshnessSchedulerStatus
 }
 
 export interface KeyMetadataVerification {
@@ -58,6 +120,38 @@ export interface KeyMetadataVerification {
   quota_metadata_ready: boolean
   quota_metadata_issue?: string | null
   note: string
+}
+
+export interface KeyTestResult {
+  status: "valid" | "rate_limited" | "invalid" | "model_unavailable" | "unreachable"
+  message?: string
+  availableModels?: string[]
+  verification?: KeyMetadataVerification
+}
+
+interface KeyTestPayload {
+  valid: boolean
+  rate_limited: boolean
+  error_code?: string | null
+  message?: string | null
+  available_models?: string[] | null
+  verification?: KeyMetadataVerification | null
+}
+
+function toKeyTestResult(data: KeyTestPayload): KeyTestResult {
+  const message = data.message ?? undefined
+  const availableModels = data.available_models ?? undefined
+  const verification = data.verification ?? undefined
+  // Order matters: quota and model states ride on valid keys, so they
+  // must win over the valid flag. Only an auth failure is "invalid".
+  if (data.rate_limited)
+    return { status: "rate_limited", message, availableModels, verification }
+  if (data.error_code === "model_not_found")
+    return { status: "model_unavailable", message, availableModels, verification }
+  if (data.error_code === "unreachable")
+    return { status: "unreachable", message, availableModels, verification }
+  if (data.valid) return { status: "valid", message, availableModels, verification }
+  return { status: "invalid", message, availableModels, verification }
 }
 
 export interface PreflightResult {
@@ -84,6 +178,11 @@ export interface ModelSelection {
 export interface RunStreamEvent {
   event_type: string
   [key: string]: unknown
+}
+
+/** Left out of a normal request, so only a run whose user accepted old limits can ask for them. */
+function staleQuotaField(providerIds: string[] = []) {
+  return providerIds.length > 0 ? { stale_quota_override_provider_ids: providerIds } : {}
 }
 
 function createAbortError(signal: AbortSignal): unknown {
@@ -149,12 +248,35 @@ export class ApiClient {
     return this.request<Catalog>("/api/catalog")
   }
 
+  /**
+   * GET /api/providers/freshness — quota-metadata freshness + capabilities.
+   * The optional signal cancels the underlying browser fetch. In the desktop
+   * runtime the Tauri IPC request cannot be cancelled mid-flight (Rust owns
+   * the HTTP call), so it is raced with the signal instead: the caller's
+   * promise settles on abort while the late IPC completion is discarded by
+   * the component's request-generation guard.
+   */
+  static async freshness(signal?: AbortSignal): Promise<FreshnessReport> {
+    if (isDesktopTauriRuntime()) {
+      // Check before initiating the IPC op: Rust owns the HTTP call and
+      // cannot cancel it once started, so an already-aborted signal must
+      // reject without ever calling desktopBackendRequest.
+      throwIfAborted(signal)
+      return raceWithAbort(
+        desktopBackendRequest<FreshnessReport>({ op: "providers_freshness" }),
+        signal,
+      )
+    }
+    return this.request<FreshnessReport>("/api/providers/freshness", { signal })
+  }
+
   static preflight(
     question: string,
     minutes: number,
     usage: UsageEntry[] = [],
     providerKeys: Record<string, string> = {},
-    selection: ModelSelection = { selected: [], pins: {} }
+    selection: ModelSelection = { selected: [], pins: {} },
+    acceptedStaleQuota: string[] = [],
   ): Promise<PreflightResult> {
     const body = {
       question,
@@ -162,6 +284,7 @@ export class ApiClient {
       provider_keys: providerKeys,
       model_selection: selection,
       usage_snapshot: usage,
+      ...staleQuotaField(acceptedStaleQuota),
     }
     if (isDesktopTauriRuntime()) {
       return desktopBackendRequest<PreflightResult>({ op: "preflight", body })
@@ -180,10 +303,16 @@ export class ApiClient {
       confirmedTier: number
       providerKeys: Record<string, string>
       searchKeys?: Record<string, string>
+      /** Desktop only: the backend adds the Tavily key from the OS keyring. */
+      useSavedSearchKey?: boolean
       attachments?: Array<{ filename: string; media_type: string; content: string }>
       selection: ModelSelection
       usage: UsageEntry[]
+      /** Providers whose outdated quota limits the user accepted for this run. */
+      acceptedStaleQuota?: string[]
       signal?: AbortSignal
+      /** Called right before the request, once the desktop app has its ticket. If it throws, nothing is sent. */
+      beforeSend?: () => void
     },
     onEvent: (event: RunStreamEvent) => void
   ): Promise<{
@@ -205,6 +334,7 @@ export class ApiClient {
       streamUrl = `${grant.apiUrl}/api/run`
       extraHeaders["X-Assembly-Token"] = runTicket
     }
+    args.beforeSend?.()
     const response = await fetch(streamUrl, {
       method: "POST",
       headers: this.headers(extraHeaders),
@@ -218,9 +348,11 @@ export class ApiClient {
         ...(args.searchKeys && Object.keys(args.searchKeys).length > 0
           ? { search_keys: args.searchKeys }
           : {}),
+        ...(args.useSavedSearchKey ? { use_saved_search_key: true } : {}),
         ...(args.attachments?.length ? { attachments: args.attachments } : {}),
         model_selection: args.selection,
         usage_snapshot: args.usage,
+        ...staleQuotaField(args.acceptedStaleQuota),
       }),
       signal: args.signal,
     })
@@ -308,24 +440,8 @@ export class ApiClient {
     return data
   }
 
-  static async testKey(
-    provider: string,
-    key: string
-  ): Promise<{
-    status: "valid" | "rate_limited" | "invalid" | "model_unavailable" | "unreachable"
-    message?: string
-    availableModels?: string[]
-    verification?: KeyMetadataVerification
-  }> {
+  static async testKey(provider: string, key: string): Promise<KeyTestResult> {
     try {
-      type KeyTestPayload = {
-        valid: boolean
-        rate_limited: boolean
-        error_code?: string | null
-        message?: string | null
-        available_models?: string[] | null
-        verification?: KeyMetadataVerification | null
-      }
       const data = isDesktopTauriRuntime()
         ? await desktopBackendRequest<KeyTestPayload>({
             op: "keys_test",
@@ -335,19 +451,7 @@ export class ApiClient {
             method: "POST",
             body: JSON.stringify({ provider, key }),
           })
-      const message = data.message ?? undefined
-      const availableModels = data.available_models ?? undefined
-      const verification = data.verification ?? undefined
-      // Order matters: quota and model states ride on valid keys, so they
-      // must win over the valid flag. Only an auth failure is "invalid".
-      if (data.rate_limited)
-        return { status: "rate_limited", message, availableModels, verification }
-      if (data.error_code === "model_not_found")
-        return { status: "model_unavailable", message, availableModels, verification }
-      if (data.error_code === "unreachable")
-        return { status: "unreachable", message, availableModels, verification }
-      if (data.valid) return { status: "valid", message, availableModels, verification }
-      return { status: "invalid", message, availableModels, verification }
+      return toKeyTestResult(data)
     } catch (e: unknown) {
       // The endpoint's own per-IP limiter answers HTTP 429: provider quota,
       // never an invalid key. Anything else means we never got an answer.
@@ -358,6 +462,27 @@ export class ApiClient {
         }
       return { status: "unreachable", message: "Couldn't reach the server; try again." }
     }
+  }
+
+  /** Desktop only: the providers with a key in the OS keyring. The keys themselves never come back. */
+  static async desktopKeyIds(): Promise<string[]> {
+    const saved = await desktopBackendRequest<{ provider: string }[]>({ op: "keys_list" })
+    return saved.map(({ provider }) => provider)
+  }
+
+  /** Desktop only: saves a key in the OS keyring. Null means that it was saved without a check. */
+  static async saveDesktopKey(provider: string, key: string): Promise<KeyTestResult | null> {
+    const { verification } = await desktopBackendRequest<{ verification?: KeyTestPayload | null }>({
+      op: "keys_save",
+      provider,
+      key,
+    })
+    return verification ? toKeyTestResult(verification) : null
+  }
+
+  /** Desktop only: removes one key from the OS keyring. */
+  static async deleteDesktopKey(provider: string): Promise<void> {
+    await desktopBackendRequest({ op: "keys_delete", provider })
   }
 
   static async clearAllKeys(): Promise<void> {

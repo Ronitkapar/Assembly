@@ -1,4 +1,13 @@
-import type { SourceData, ActivityFeedEntry } from "./events"
+import {
+  boundClaimAssessments,
+  hasPhase3Verification,
+  normalizeClaimAssessments,
+  normalizeVerificationSummary,
+  type ActivityFeedEntry,
+  type ClaimAssessmentData,
+  type SourceData,
+  type VerificationSummaryData,
+} from "./events"
 import {
   normalizeConsensusMetrics,
   normalizeCritiqueActivityList,
@@ -22,6 +31,7 @@ import {
   MAX_USAGE,
   serializeAssemblyBackup,
 } from "./history-file-limits"
+import { normalizeStaleQuota, type StaleQuotaUse } from "./stale-quota"
 
 function notifyHistoryChange() {
   if (
@@ -68,13 +78,9 @@ export interface HistoryRecord {
   /** Distinct model families used by the completed team, when known. */
   modelFamilies?: string[]
   /** Verification summary captured by the orchestrator when the run completed. */
-  verification?: {
-    agents?: number
-    families?: number
-    rounds?: number
-    disagreements_resolved?: number
-    sources_verified?: number
-  }
+  verification?: VerificationSummaryData
+  /** Bounded claim-source assessments captured when the run completed; omitted for legacy histories. */
+  claimAssessments?: ClaimAssessmentData[]
   /** Backend consensus values from the final evaluation; omitted when not recorded. */
   consensusMetrics?: ConsensusMetrics
   /** Critique calls per round. `[]` means none ran; omitted when not recorded. */
@@ -97,6 +103,8 @@ export interface HistoryRecord {
   missingRoles?: string[]
   /** Sanitized degradation warnings emitted for the run. */
   warnings?: string[]
+  /** Providers this run used with outdated quota limits, after the user accepted them. */
+  staleQuota?: StaleQuotaUse[]
 }
 
 export interface UsageRecord {
@@ -105,6 +113,24 @@ export interface UsageRecord {
   count: number
   tokens: number
 }
+
+/** What an import does to the saved history, counted in runs of the imported file. */
+export interface ImportSummary {
+  /** Runs that are not saved yet. */
+  added: number
+  /** Saved runs that the file's copy replaces. */
+  replaced: number
+  /** Saved runs that stay, because the file only has an unfinished copy. */
+  kept: number
+  /** New runs beyond the ``MAX_HISTORY`` limit. */
+  leftOut: number
+  /** New and saved runs that lose their metrics because there is no room for them. */
+  metricsRemoved: number
+  /** Usage totals of the file beyond the ``MAX_USAGE`` limit. */
+  usageLeftOut: number
+}
+
+export type ConfirmImport = (summary: ImportSummary) => Promise<boolean>
 
 export interface StorageService {
   listHistory(): Promise<HistoryRecord[]>
@@ -117,7 +143,11 @@ export interface StorageService {
   getUsage(): Promise<UsageRecord[]>
   setUsage(entries: UsageRecord[]): Promise<void>
   exportJSON(): Promise<string>
-  importJSON(text: string): Promise<void>
+  /**
+   * Validate a history export and merge it. ``confirm`` is asked before anything
+   * is written. Resolves to what was merged, or null when it was declined.
+   */
+  importJSON(text: string, confirm?: ConfirmImport): Promise<ImportSummary | null>
 }
 
 const DB_NAME = "assembly"
@@ -127,6 +157,14 @@ export class StorageError extends Error {
   constructor(operation: string) {
     super(`Couldn't ${operation} on this device: browser storage is unavailable or full. Your existing saved data was not intentionally replaced.`)
     this.name = "StorageError"
+  }
+}
+
+/** An import failed halfway, and the saved data could not be put back. */
+class RollbackError extends StorageError {
+  constructor() {
+    super("import history")
+    this.message = "Import failed and storage rollback could not be confirmed. Do not clear site data; retry after freeing browser storage."
   }
 }
 
@@ -224,8 +262,8 @@ async function idbSet(key: string, value: unknown): Promise<void> {
 
 /**
  * Persist imported history and usage together. IndexedDB commits both keys
- * in one transaction; the localStorage fallback snapshots both old values
- * and rolls back if either write fails.
+ * in one transaction; the localStorage fallback puts the old history back
+ * if the usage cannot be written after it.
  */
 async function idbSetImportState(history: HistoryRecord[], usage: UsageRecord[]): Promise<void> {
   let db: IDBDatabase
@@ -238,29 +276,23 @@ async function idbSetImportState(history: HistoryRecord[], usage: UsageRecord[])
       const historyKey = "assembly:history"
       const usageKey = "assembly:usage"
       const previousHistory = local.getItem(historyKey)
-      const previousUsage = local.getItem(usageKey)
 
+      // A write that fails leaves its old value, so only the first one can need a rollback.
+      local.setItem(historyKey, JSON.stringify(history))
       try {
-        local.setItem(historyKey, JSON.stringify(history))
         local.setItem(usageKey, JSON.stringify(usage))
       } catch (writeError) {
         try {
           if (previousHistory === null) local.removeItem(historyKey)
           else local.setItem(historyKey, previousHistory)
-          if (previousUsage === null) local.removeItem(usageKey)
-          else local.setItem(usageKey, previousUsage)
         } catch {
-          throw new Error("Import failed and storage rollback could not be confirmed. Do not clear site data; retry after freeing browser storage.")
+          throw new RollbackError()
         }
         throw writeError
       }
       return
     } catch (fallbackError) {
-      const error = storageError("import history", fallbackError)
-      if (fallbackError instanceof Error && fallbackError.message.includes("rollback could not be confirmed")) {
-        error.message = fallbackError.message
-      }
-      throw error
+      throw fallbackError instanceof RollbackError ? fallbackError : storageError("import history", fallbackError)
     }
   }
 
@@ -340,26 +372,62 @@ interface NormalizeHistoryOptions {
   isIncoming?: boolean
 }
 
-function normalizeSourcesList(raw: unknown): SourceData[] {
-  if (!Array.isArray(raw)) return []
-  return raw.flatMap((item): SourceData[] => {
-    if (!isRecord(item) || !isNonEmptyString(item.url) || item.url.length > 2048) return []
+const PUBLIC_SUFFIX_2 = new Set([
+  "co.uk",
+  "org.uk",
+  "ac.uk",
+  "gov.uk",
+  "com.au",
+  "co.jp",
+  "co.in",
+  "com.br",
+])
+
+/** Heuristic eTLD+1 mirroring backend `registrable_domain()` in `src/research/citation_manager.py`. */
+function registrableDomain(host: string): string {
+  const cleaned = host.trim().replace(/^\.+|\.+$/g, "").toLowerCase()
+  if (!cleaned) return ""
+  if (cleaned.startsWith("[") || cleaned.includes(":") || /^\d+(?:\.\d+){3}$/.test(cleaned)) {
+    return cleaned
+  }
+  const labels = cleaned.split(".").filter(Boolean)
+  if (labels.length <= 2) return labels.join(".")
+  if (PUBLIC_SUFFIX_2.has(labels.slice(-2).join("."))) {
+    return labels.slice(-3).join(".")
+  }
+  return labels.slice(-2).join(".")
+}
+
+function normalizeSourcesWithIndexMap(
+  raw: unknown,
+): { sources: SourceData[]; citationMap: Map<number, number> } {
+  const sources: SourceData[] = []
+  const citationMap = new Map<number, number>()
+  if (!Array.isArray(raw)) return { sources, citationMap }
+  raw.forEach((item, index) => {
+    if (!isRecord(item) || !isNonEmptyString(item.url) || item.url.length > 2048) return
 
     let parsedUrl: URL
     try {
       parsedUrl = new URL(item.url)
     } catch {
-      return []
+      return
     }
-    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") return []
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") return
 
     const source: SourceData = { url: item.url }
     if (typeof item.id === "string" && item.id.length > 0) source.id = item.id.slice(0, 120)
     if (typeof item.title === "string") source.title = item.title.slice(0, 1000)
     if (typeof item.snippet === "string") source.snippet = item.snippet.slice(0, 2000)
     if (typeof item.verified === "boolean") source.verified = item.verified
-    return [source]
+    sources.push(source)
+    citationMap.set(index + 1, sources.length)
   })
+  return { sources, citationMap }
+}
+
+function normalizeSourcesList(raw: unknown): SourceData[] {
+  return normalizeSourcesWithIndexMap(raw).sources
 }
 
 function normalizeTeamList(raw: unknown): HistoryTeamMember[] {
@@ -381,7 +449,8 @@ function normalizeTeamList(raw: unknown): HistoryTeamMember[] {
   })
 }
 
-function normalizeFeedList(raw: unknown): ActivityFeedEntry[] {
+/** An entry without a time gets the run's, so that reading a run twice gives the same result. */
+function normalizeFeedList(raw: unknown, runTime: string): ActivityFeedEntry[] {
   if (!Array.isArray(raw)) return []
   const validTypes = ["info", "success", "warning", "error"] as const
   return raw.slice(0, 50).flatMap((item): ActivityFeedEntry[] => {
@@ -392,7 +461,7 @@ function normalizeFeedList(raw: unknown): ActivityFeedEntry[] {
       : "info"
     return [{
       id: item.id.slice(0, 80),
-      timestamp: typeof item.timestamp === "string" ? item.timestamp.slice(0, 64) : new Date().toISOString(),
+      timestamp: (typeof item.timestamp === "string" ? item.timestamp : runTime).slice(0, 64),
       message: item.message.slice(0, 500),
       type,
     }]
@@ -451,24 +520,105 @@ function normalizeHistory(
   if (Array.isArray(value.modelFamilies) && value.modelFamilies.every((item) => typeof item === "string")) {
     record.modelFamilies = [...new Set(value.modelFamilies)]
   }
-  if (
-    isRecord(value.verification) &&
-    Object.entries(value.verification).every(([key, metric]) =>
-      ["agents", "families", "rounds", "disagreements_resolved", "sources_verified"].includes(key)
-        ? typeof metric === "number" && Number.isFinite(metric) && metric >= 0
-        : false
-    )
-  ) {
-    record.verification = {
-      ...(typeof value.verification.agents === "number" ? { agents: value.verification.agents } : {}),
-      ...(typeof value.verification.families === "number" ? { families: value.verification.families } : {}),
-      ...(typeof value.verification.rounds === "number" ? { rounds: value.verification.rounds } : {}),
-      ...(typeof value.verification.disagreements_resolved === "number"
-        ? { disagreements_resolved: value.verification.disagreements_resolved }
-        : {}),
-      ...(typeof value.verification.sources_verified === "number"
-        ? { sources_verified: value.verification.sources_verified }
-        : {}),
+  const normalizedVerification = normalizeVerificationSummary(value.verification)
+  if (normalizedVerification) {
+    record.verification = normalizedVerification
+  }
+  const { sources: normalizedSources, citationMap } = normalizeSourcesWithIndexMap(value.sources)
+  const sourcesWereFiltered =
+    Array.isArray(value.sources) && normalizedSources.length < value.sources.length
+  // Parse all valid assessments first, remap/filter against surviving sources,
+  // and apply the 100-row bound only after removed sources are filtered out.
+  const rawAssessments = normalizeClaimAssessments(value.claimAssessments, Number.POSITIVE_INFINITY)
+  let alignedAssessments: ClaimAssessmentData[] | null = null
+  if (rawAssessments && rawAssessments.length > 0) {
+    alignedAssessments = Array.isArray(value.sources)
+      ? rawAssessments.flatMap((assessment): ClaimAssessmentData[] => {
+          if (assessment.citation_number === null || assessment.citation_number === undefined) {
+            return [assessment]
+          }
+          const remapped = citationMap.get(assessment.citation_number)
+          if (remapped === undefined) return []
+          return [{ ...assessment, citation_number: remapped }]
+        })
+      : rawAssessments
+    if (sourcesWereFiltered) {
+      // Revalidate corroboration against surviving sources using registrable
+      // domains (matching backend `registrable_domain()`): a claim remains
+      // corroborated only if at least 2 distinct surviving registrable domains
+      // support it and no surviving assessment contradicts it.
+      const supportedDomainsByClaim = new Map<string, Set<string>>()
+      const contradictedClaims = new Set<string>()
+      for (const item of alignedAssessments) {
+        if (item.status === "contradicted") {
+          contradictedClaims.add(item.claim_id)
+        } else if (
+          item.status === "supported" &&
+          item.corroborated &&
+          typeof item.citation_number === "number"
+        ) {
+          const source = normalizedSources[item.citation_number - 1]
+          if (source) {
+            try {
+              const domain = registrableDomain(new URL(source.url).hostname)
+              if (domain) {
+                const domains = supportedDomainsByClaim.get(item.claim_id) ?? new Set<string>()
+                domains.add(domain)
+                supportedDomainsByClaim.set(item.claim_id, domains)
+              }
+            } catch {
+              // Ignore unparseable hostnames
+            }
+          }
+        }
+      }
+      alignedAssessments = alignedAssessments.map((item) => {
+        if (!item.corroborated) return item
+        const stillCorroborated =
+          !contradictedClaims.has(item.claim_id) &&
+          (supportedDomainsByClaim.get(item.claim_id)?.size ?? 0) >= 2
+        return stillCorroborated ? item : { ...item, corroborated: false }
+      })
+    }
+    const boundedAssessments = boundClaimAssessments(alignedAssessments, 100)
+    if (boundedAssessments.length > 0) {
+      record.claimAssessments = boundedAssessments
+    }
+  }
+  if (sourcesWereFiltered && record.verification) {
+    if (alignedAssessments !== null) {
+      record.verification = {
+        ...record.verification,
+        sources_cited: normalizedSources.length,
+        external_sources_used: normalizedSources.length > 0,
+        sources_verified: new Set(
+          alignedAssessments.filter((a) => a.status === "supported").map((a) => a.source_id),
+        ).size,
+        sources_contradicted: new Set(
+          alignedAssessments.filter((a) => a.status === "contradicted").map((a) => a.source_id),
+        ).size,
+        claims_supported: alignedAssessments.filter((a) => a.status === "supported").length,
+        claims_contradicted: alignedAssessments.filter((a) => a.status === "contradicted").length,
+        claims_insufficient: alignedAssessments.filter(
+          (a) => a.status === "insufficient_evidence",
+        ).length,
+        claims_not_assessed: alignedAssessments.filter((a) => a.status === "not_assessed").length,
+        claims_corroborated: new Set(
+          alignedAssessments.filter((a) => a.corroborated).map((a) => a.claim_id),
+        ).size,
+      }
+    } else {
+      const reconciled = { ...record.verification }
+      delete reconciled.sources_verified
+      delete reconciled.sources_contradicted
+      delete reconciled.claims_supported
+      delete reconciled.claims_contradicted
+      delete reconciled.claims_insufficient
+      delete reconciled.claims_not_assessed
+      delete reconciled.claims_corroborated
+      reconciled.sources_cited = normalizedSources.length
+      reconciled.external_sources_used = normalizedSources.length > 0
+      record.verification = reconciled
     }
   }
   const consensusMetrics = normalizeConsensusMetrics(value.consensusMetrics)
@@ -492,7 +642,6 @@ function normalizeHistory(
       ...(typeof item.resolved === "boolean" ? { resolved: item.resolved } : {}),
     }))
   }
-  const normalizedSources = normalizeSourcesList(value.sources)
   if (normalizedSources.length > 0) record.sources = normalizedSources
   if (Array.isArray(value.retrievedSources)) {
     const normalizedRetrieved = normalizeSourcesList(value.retrievedSources)
@@ -502,7 +651,7 @@ function normalizeHistory(
   }
   const normalizedTeam = normalizeTeamList(value.team)
   if (normalizedTeam.length > 0) record.team = normalizedTeam
-  const normalizedFeed = normalizeFeedList(value.feed)
+  const normalizedFeed = normalizeFeedList(value.feed, value.created_at)
   if (normalizedFeed.length > 0) record.feed = normalizedFeed
   if (Array.isArray(value.attachments)) {
     let totalAttachmentBytes = 0
@@ -563,6 +712,8 @@ function normalizeHistory(
   ) {
     record.warnings = [...new Set(value.warnings)]
   }
+  const staleQuota = normalizeStaleQuota(value.staleQuota)
+  if (staleQuota.length > 0) record.staleQuota = staleQuota
   return record
 }
 
@@ -616,8 +767,9 @@ function validateImportPayload(raw: unknown): { history: HistoryRecord[]; usage:
     })
   })
   return {
-    history: [...historyById.values()].slice(0, MAX_HISTORY),
-    usage: [...usageByKey.values()].slice(0, MAX_USAGE),
+    // Not limited here: the import counts what does not fit.
+    history: [...historyById.values()],
+    usage: [...usageByKey.values()],
   }
 }
 
@@ -626,7 +778,7 @@ function parseImport(text: string): { history: HistoryRecord[]; usage: UsageReco
   try {
     raw = JSON.parse(text)
   } catch {
-    throw new Error("Import file isn't valid JSON. No saved data was changed.")
+    throw new Error("This file is damaged or isn't valid JSON. Choose the file you exported from Assembly. No saved data was changed.")
   }
   return validateImportPayload(raw)
 }
@@ -644,6 +796,8 @@ class BaseStorage implements StorageService {
   }
 
   async listHistory(): Promise<HistoryRecord[]> {
+    // The entry of a run that has just started may still be on its way into storage.
+    await this.historyLock
     const items = (await idbGet<unknown>("history", true)) ?? []
     if (!Array.isArray(items)) return []
     return items.map((item) => normalizeHistory(item)).filter((item): item is HistoryRecord => item !== null)
@@ -718,7 +872,8 @@ class BaseStorage implements StorageService {
 
   async setUsage(entries: UsageRecord[]): Promise<void> {
     const valid = entries.map(normalizeUsage).filter((item): item is UsageRecord => item !== null)
-    await idbSet("usage", valid.slice(0, MAX_USAGE))
+    // An import merges usage too, so it must not run in between.
+    await this.withHistoryLock(() => idbSet("usage", valid.slice(0, MAX_USAGE)))
   }
 
   /**
@@ -744,7 +899,7 @@ class BaseStorage implements StorageService {
  * Rejects external imports over 5 MiB while allowing bounded valid version-1
  * Assembly backups up to MAX_BACKUP_IMPORT_BYTES.
  */
-  async importJSON(text: string): Promise<void> {
+  async importJSON(text: string, confirm?: ConfirmImport): Promise<ImportSummary | null> {
     const size = new TextEncoder().encode(text).byteLength
 
     if (size > MAX_BACKUP_IMPORT_BYTES) {
@@ -774,63 +929,133 @@ class BaseStorage implements StorageService {
       data = parseImport(text)
     }
 
-    await this.withHistoryLock(async () => {
-      const currentHistory = (await idbGet<unknown>("history")) ?? []
-      const currentUsage = (await idbGet<unknown>("usage")) ?? []
-
-      const history = Array.isArray(currentHistory)
-        ? currentHistory.map((item) => normalizeHistory(item)).filter((item): item is HistoryRecord => item !== null)
-        : []
-
-      const usage = Array.isArray(currentUsage)
-        ? currentUsage.map(normalizeUsage).filter((item): item is UsageRecord => item !== null)
-        : []
-
-      const mergedHistory = new Map(history.map((item) => [item.id, item]))
-
-      const imported = new Set<string>()
-      for (const item of data.history) {
-        const current = mergedHistory.get(item.id)
-        if (current && isOlderCopy(item, current)) continue
-        mergedHistory.set(item.id, current ? withStoredRunMetrics(item, current) : item)
-        imported.add(item.id)
+    let withMetrics = true
+    let confirmed: ImportEffect | null = null
+    for (;;) {
+      // Asked without the lock, so a run that finishes meanwhile can be saved.
+      if (confirm) {
+        const { summary, effect } = await planImport(data, withMetrics)
+        if (!confirmed || !sameEffect(confirmed, effect)) {
+          if (!(await confirm(summary))) return null
+          confirmed = effect
+        }
       }
 
-      const mergedUsage = new Map(
-        usage.map((item) => [`${item.provider}\u0000${item.model}`, item])
-      )
-
-      for (const item of data.usage) {
-        const key = `${item.provider}\u0000${item.model}`
-        const current = mergedUsage.get(key)
-
-        mergedUsage.set(key, current ? {
-          ...item,
-          count: Math.max(current.count, item.count),
-          tokens: Math.max(current.tokens, item.tokens),
-        } : item)
+      const merged = await this.withHistoryLock(async () => {
+        const { history, usage, summary, effect } = await planImport(data, withMetrics)
+        // The history changed while the question was open: ask again.
+        if (confirmed && !sameEffect(confirmed, effect)) return null
+        try {
+          await idbSetImportState(history, usage)
+          return summary
+        } catch (error) {
+          // The new history may be saved already, so show it with the error.
+          if (error instanceof RollbackError) notifyHistoryChange()
+          if (error instanceof RollbackError || !history.some(hasRunMetrics)) throw error
+          // Storage may be full. Metrics are only given up after asking again.
+          withMetrics = false
+          return null
+        }
+      })
+      if (merged) {
+        notifyHistoryChange()
+        return merged
       }
-
-      const nextUsage = [...mergedUsage.values()].slice(0, MAX_USAGE)
-      const nextHistory = fitToSizeLimit(
-        [...mergedHistory.values()].slice(0, MAX_HISTORY),
-        nextUsage,
-        imported,
-      )
-      if (!nextHistory) {
-        throw new Error(
-          `This backup and your saved history together exceed ${MAX_BACKUP_IMPORT_MIB} MiB. No saved data was changed. Export your current history to keep a copy, delete runs you no longer need, then import again.`
-        )
-      }
-
-      // Preserve unrelated local history and settings.
-      await writeWithRoom(nextHistory, (items) => idbSetImportState(items, nextUsage))
-    })
+    }
   }
 }
 
+/** What an import does to each run and usage total, with the saved run that it replaces. */
+type ImportEffect = Array<{ outcome: keyof ImportSummary; id: string; replaces?: HistoryRecord }>
+
+/** Equal counts are not enough: other runs may be affected, or a replaced run may have a newer answer. */
+function sameEffect(a: ImportEffect, b: ImportEffect): boolean {
+  return a.length === b.length && a.every((item, index) =>
+    item.outcome === b[index].outcome && item.id === b[index].id
+    && JSON.stringify(item.replaces) === JSON.stringify(b[index].replaces))
+}
+
+/** Merge a validated import with the saved data, without writing anything. */
+async function planImport(
+  data: { history: HistoryRecord[]; usage: UsageRecord[] },
+  withMetrics: boolean,
+): Promise<{
+  history: HistoryRecord[]
+  usage: UsageRecord[]
+  summary: ImportSummary
+  effect: ImportEffect
+}> {
+  const currentHistory = (await idbGet<unknown>("history")) ?? []
+  const currentUsage = (await idbGet<unknown>("usage")) ?? []
+
+  const history = Array.isArray(currentHistory)
+    ? currentHistory.map((item) => normalizeHistory(item)).filter((item): item is HistoryRecord => item !== null)
+    : []
+
+  const usage = Array.isArray(currentUsage)
+    ? currentUsage.map(normalizeUsage).filter((item): item is UsageRecord => item !== null)
+    : []
+
+  const mergedHistory = new Map(history.map((item) => [item.id, item]))
+  const summary: ImportSummary = { added: 0, replaced: 0, kept: 0, leftOut: 0, metricsRemoved: 0, usageLeftOut: 0 }
+  const effect: ImportEffect = []
+
+  const imported = new Set<string>()
+  for (const item of data.history) {
+    const current = mergedHistory.get(item.id)
+    // Saved runs come first, so the limit only ever leaves out new ones.
+    const outcome = current
+      ? (isOlderCopy(item, current) ? "kept" : "replaced")
+      : (mergedHistory.size >= MAX_HISTORY ? "leftOut" : "added")
+    summary[outcome] += 1
+    effect.push({ outcome, id: item.id, ...(outcome === "replaced" ? { replaces: current } : {}) })
+    if (outcome === "kept" || outcome === "leftOut") continue
+    mergedHistory.set(item.id, current ? withStoredRunMetrics(item, current) : item)
+    imported.add(item.id)
+  }
+
+  const mergedUsage = new Map(
+    usage.map((item) => [`${item.provider}\u0000${item.model}`, item])
+  )
+
+  for (const item of data.usage) {
+    const key = `${item.provider}\u0000${item.model}`
+    const current = mergedUsage.get(key)
+
+    mergedUsage.set(key, current ? {
+      ...item,
+      count: Math.max(current.count, item.count),
+      tokens: Math.max(current.tokens, item.tokens),
+    } : item)
+  }
+
+  // Saved totals come first here too.
+  const nextUsage = [...mergedUsage.values()].slice(0, MAX_USAGE)
+  for (const key of [...mergedUsage.keys()].slice(MAX_USAGE)) {
+    summary.usageLeftOut += 1
+    effect.push({ outcome: "usageLeftOut", id: key })
+  }
+  const merged = [...mergedHistory.values()].slice(0, MAX_HISTORY)
+  const nextHistory = fitToSizeLimit(withMetrics ? merged : merged.map(withoutRunMetrics), nextUsage, imported)
+  if (!nextHistory) {
+    throw new Error(
+      `This backup and your saved history together exceed ${MAX_BACKUP_IMPORT_MIB} MiB. No saved data was changed. Export your current history to keep a copy, delete runs you no longer need, then import again.`
+    )
+  }
+  merged.forEach((item, index) => {
+    if (!hasRunMetrics(item) || hasRunMetrics(nextHistory[index])) return
+    summary.metricsRemoved += 1
+    effect.push({ outcome: "metricsRemoved", id: item.id })
+  })
+  return { history: nextHistory, usage: nextUsage, summary, effect }
+}
+
 function hasRunMetrics(record: HistoryRecord): boolean {
-  return Boolean(record.consensusMetrics || record.critiqueActivity)
+  return Boolean(
+    record.consensusMetrics ||
+      record.critiqueActivity ||
+      (record.claimAssessments && record.claimAssessments.length > 0),
+  )
 }
 
 /** Write the history. If that fails, for example because storage is full, try once without run metrics. */
@@ -850,6 +1075,7 @@ function withoutRunMetrics(record: HistoryRecord): HistoryRecord {
   const copy = { ...record }
   delete copy.consensusMetrics
   delete copy.critiqueActivity
+  delete copy.claimAssessments
   return copy
 }
 
@@ -877,12 +1103,64 @@ function fitToSizeLimit(
   ) ?? null
 }
 
+function sourcesMatch(
+  left: SourceData[] | undefined,
+  right: SourceData[] | undefined,
+): boolean {
+  const a = left ?? []
+  const b = right ?? []
+  if (a.length !== b.length) return false
+  return a.every((source, index) => source.url === b[index]?.url)
+}
+
+const PHASE3_VERIFICATION_KEYS = [
+  "sources_cited",
+  "sources_verified",
+  "sources_contradicted",
+  "claims_supported",
+  "claims_contradicted",
+  "claims_insufficient",
+  "claims_not_assessed",
+  "claims_corroborated",
+] as const
+
+function phase3VerificationMatches(
+  left: VerificationSummaryData | undefined,
+  right: VerificationSummaryData | undefined,
+): boolean {
+  if (!left || !right) return false
+  return PHASE3_VERIFICATION_KEYS.every((key) => left[key] === right[key])
+}
+
 /** Keep the stored metrics when a backup from an older version has none for the same answer. */
 function withStoredRunMetrics(backup: HistoryRecord, current: HistoryRecord): HistoryRecord {
   if (backup.answer !== current.answer) return backup
   const merged = { ...backup }
   if (!merged.consensusMetrics && current.consensusMetrics) merged.consensusMetrics = current.consensusMetrics
   if (!merged.critiqueActivity && current.critiqueActivity) merged.critiqueActivity = current.critiqueActivity
+  if (sourcesMatch(merged.sources, current.sources)) {
+    const backupHasPhase3 = hasPhase3Verification(merged.verification)
+    const backupHasAssessments = Boolean(
+      merged.claimAssessments && merged.claimAssessments.length > 0,
+    )
+    const canRestoreAssessments =
+      !backupHasPhase3 || phase3VerificationMatches(merged.verification, current.verification)
+    if (
+      canRestoreAssessments &&
+      !backupHasAssessments &&
+      current.claimAssessments &&
+      current.claimAssessments.length > 0
+    ) {
+      merged.claimAssessments = current.claimAssessments
+    }
+    if (
+      !backupHasPhase3 &&
+      !backupHasAssessments &&
+      hasPhase3Verification(current.verification)
+    ) {
+      merged.verification = { ...merged.verification, ...current.verification }
+    }
+  }
   return merged
 }
 

@@ -6,7 +6,6 @@ execution stores when mock providers fail, retry, and get rerouted (issue #238).
 
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -15,7 +14,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 import src.api.executions as exec_mod
 import src.orchestration.orchestrator as orch_mod
-from src.agents.base_agent import AgentOutput, BaseAgent
+from src.agents.base_agent import BaseAgent
 from src.core.config import settings
 from src.database.base import Base
 from src.database.models import AgentRun, Execution
@@ -196,7 +195,8 @@ async def test_replacement_contribution_survives_failed_later_attempt(
     assert status == "completed"
     assert len(run.failures) == 2  # the first solve attempt and the debate attempt
     assert rows["solver"] == [
-        ("completed_historical", REPLACEMENT, run.failures[-1], "failed")
+        ("completed", REPLACEMENT, run.failures[-1], None),
+        ("failed", run.failures[-1], run.failures[-1], "failed"),
     ]
 
 
@@ -257,32 +257,6 @@ async def test_strike_validation_fallback_names_the_critic_that_took_the_turn(
     ]
 
 
-def test_later_turn_fallback_is_attributed_to_the_listed_agent() -> None:
-    """Only a solve-phase output may come from a replacement agent."""
-    agent = SimpleNamespace(
-        agent_id="a1",
-        agent_type="solver",
-        model="own-model",
-        provider=SimpleNamespace(provider_name="own"),
-    )
-    solved, debated = (
-        AgentOutput(
-            agent_id="a1",
-            agent_type="solver",
-            position="42",
-            confidence=0.9,
-            model="other-model",
-            provider="other",
-            outcome="fallback_success",
-        )
-        for _ in range(2)
-    )
-    for output, attempt in ((solved, None), (debated, "own-model")):
-        outcomes = orch_mod._summarize_team_outcomes([agent], [output], [solved])[2]
-        assert outcomes[0]["model"] == "other-model"
-        assert outcomes[0].get("attempt_model") == attempt
-
-
 async def test_solve_retry_without_a_later_turn_keeps_the_replacement(
     run: _Run, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -317,9 +291,12 @@ async def test_carried_contribution_is_not_credited_to_failed_replacement(
     status, rows = await run.execute()
 
     assert status == "completed"
-    assert (
-        rows["solver"] == [("completed_historical", PRIMARY, REPLACEMENT, "failed")] * 2
-    )
+    assert rows["solver"] == [
+        ("completed", PRIMARY, REPLACEMENT, None),
+        ("failed", REPLACEMENT, REPLACEMENT, "failed"),
+        ("completed", PRIMARY, REPLACEMENT, None),
+        ("failed", REPLACEMENT, REPLACEMENT, "failed"),
+    ]
 
 
 async def test_timed_out_adversarial_strike_is_not_stored_as_success(
@@ -342,7 +319,10 @@ async def test_timed_out_adversarial_strike_is_not_stored_as_success(
 
     assert status == "completed"
     assert strikes == ["agent_02"]
-    assert rows["critic"] == [("completed_historical", CRITIC, CRITIC, "failed")]
+    assert rows["critic"] == [
+        ("completed", CRITIC, CRITIC, None),
+        ("failed", CRITIC, CRITIC, "failed"),
+    ]
     assert rows["solver"] == [("completed", PRIMARY, PRIMARY, "primary_success")]
 
 

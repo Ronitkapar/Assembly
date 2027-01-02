@@ -95,7 +95,6 @@ def _make_result() -> SimpleNamespace:
         debate_rounds=1,
         total_tokens=10,
         routing=[],
-        agent_outcomes=[],
     )
 
 

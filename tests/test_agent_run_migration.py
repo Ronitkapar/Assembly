@@ -781,9 +781,7 @@ async def test_failed_partial_execution_persists_real_attempt_outcomes(
     result, _, _ = await _run_orchestrator_scenario(monkeypatch, [solver, critic])
     assert result.status == "failed_partial"
 
-    _persist_agent_runs(
-        db_session, "exec-partial", result.routing, result.agent_outcomes
-    )
+    _persist_agent_runs(db_session, "exec-partial", result.routing)
     db_session.commit()
     rows = {row.agent_type: row for row in db_session.query(AgentRun).all()}
     assert rows["solver"].status == "failed"
@@ -791,101 +789,56 @@ async def test_failed_partial_execution_persists_real_attempt_outcomes(
     assert rows["critic"].status == "completed"
 
 
-def test_success_outcome_keyed_by_agent_id_is_not_attributed(
+def test_persist_agent_runs_splits_historical_row_and_keeps_assignment(
     db_session: Session,
 ) -> None:
-    """agent_outcomes cannot show that the listed replacement model succeeded."""
+    """Split historical rows keep attempt_outcome on the failed row only."""
     from src.api.executions import _persist_agent_runs
     from src.database.models import AgentRun
 
     _persist_agent_runs(
         db_session,
-        "exec-ambiguous",
+        "exec-historical-cols",
         [
             {
                 "agent_id": "a1",
                 "agent_type": "solver",
-                "model": "m",
-                "provider_name": "p",
-            }
-        ],
-        [{"agent_id": "a1", "role": "solver", "outcome": "primary_success"}],
-    )
-    db_session.commit()
-    row = db_session.query(AgentRun).one()
-    assert row.attempt_outcome is None
-
-
-def test_blank_attempt_outcome_does_not_hide_a_failed_agent(
-    db_session: Session,
-) -> None:
-    """A whitespace-only outcome in the routing entry counts as missing."""
-    from src.api.executions import _persist_agent_runs
-    from src.database.models import AgentRun
-
-    _persist_agent_runs(
-        db_session,
-        "exec-blank",
-        [
+                "model": "m-old",
+                "provider_name": "p-old",
+                "assigned_model": "  m-new  ",
+                "assigned_provider_name": "  p-new  ",
+                "attempt_outcome": "  failed  ",
+                "provenance_source": "historical_completed",
+            },
             {
-                "agent_id": "a1",
-                "agent_type": "solver",
-                "model": "m",
-                "provider_name": "p",
-                "attempt_outcome": "  ",
-            }
-        ],
-        [{"agent_id": "a1", "role": "solver", "outcome": "failed"}],
-    )
-    db_session.commit()
-    row = db_session.query(AgentRun).one()
-    assert (row.status, row.attempt_outcome) == ("failed", "failed")
-
-
-def test_blank_assigned_model_does_not_hide_agent_outcomes(
-    db_session: Session,
-) -> None:
-    """A whitespace-only assigned model in the routing entry counts as missing."""
-    from src.api.executions import _persist_agent_runs
-    from src.database.models import AgentRun
-
-    _persist_agent_runs(
-        db_session,
-        "exec-blank-model",
-        [
-            {
-                "agent_id": "a1",
-                "agent_type": "solver",
-                "model": "m",
-                "provider_name": "p",
-                "assigned_model": "  ",
-            }
-        ],
-        [
-            {
-                "agent_id": "a1",
-                "role": "solver",
-                "outcome": "primary_success",
-                "model": "m-used",
-                "provider_name": "p-used",
-                "attempt_model": "m-tried",
-                "attempt_provider_name": "p-tried",
-                "latest_attempt_failed": True,
-            }
+                "agent_id": "a2",
+                "agent_type": "critic",
+                "model": "m-c",
+                "provider_name": "p-c",
+                "assigned_model": "   ",
+                "assigned_provider_name": "   ",
+                "attempt_outcome": "   ",
+            },
         ],
     )
     db_session.commit()
-    row = db_session.query(AgentRun).one()
-    assert (row.status, row.model, row.provider) == (
-        "completed_historical",
-        "m-used",
-        "p-used",
-    )
-    assert (row.assigned_model, row.assigned_provider, row.attempt_outcome) == (
-        "m-tried",
-        "p-tried",
-        "failed",
-    )
+    rows = [
+        (
+            r.agent_type,
+            r.status,
+            r.model,
+            r.provider,
+            r.assigned_model,
+            r.assigned_provider,
+            r.attempt_outcome,
+        )
+        for r in db_session.query(AgentRun).all()
+    ]
+    assert rows == [
+        ("solver", "completed", "m-old", "p-old", "m-new", "p-new", None),
+        ("solver", "failed", "m-new", "p-new", "m-new", "p-new", "failed"),
+        ("critic", "completed", "m-c", "p-c", "m-c", "p-c", None),
+    ]
 
 
 def test_init_db_upgrades_an_existing_database(
@@ -921,44 +874,3 @@ def test_init_db_upgrades_an_existing_database(
         db.commit()
         assert db.query(AgentRun).one().attempt_outcome == "failed"
     engine.dispose()
-
-
-def test_explicit_routing_provenance_wins_over_agent_outcomes(
-    db_session: Session,
-) -> None:
-    """Model names in agent_outcomes only fill gaps in the routing metadata."""
-    from src.api.executions import _persist_agent_runs
-    from src.database.models import AgentRun
-
-    _persist_agent_runs(
-        db_session,
-        "exec-explicit",
-        [
-            {
-                "agent_id": "a1",
-                "agent_type": "solver",
-                "model": "m-old",
-                "provider_name": "p-old",
-                "assigned_model": "m-new",
-                "assigned_provider_name": "p-new",
-                "attempt_outcome": "not_run",
-                "provenance_source": "historical_completed",
-            }
-        ],
-        [
-            {
-                "agent_id": "a1",
-                "role": "solver",
-                "outcome": "primary_success",
-                "model": "m-other",
-                "provider_name": "p-other",
-                "attempt_model": "m-other",
-                "attempt_provider_name": "p-other",
-            }
-        ],
-    )
-    db_session.commit()
-    row = db_session.query(AgentRun).one()
-    assert (row.model, row.provider) == ("m-old", "p-old")
-    assert (row.assigned_model, row.assigned_provider) == ("m-new", "p-new")
-    assert (row.status, row.attempt_outcome) == ("completed_historical", "not_run")

@@ -1,6 +1,7 @@
 import http from "node:http"
 import type { AddressInfo } from "node:net"
 import { test, expect } from "@playwright/test"
+import { ASSEMBLY_REPOSITORY } from "../src/lib/public-site"
 
 const CANARY_KEY = "sk-CANARY-123456789-TEST-KEY"
 async function unlockVault(page: import("@playwright/test").Page) {
@@ -102,19 +103,45 @@ test.describe("Assembly End-to-End flow (stateless)", () => {
     await expect(page.getByRole("button", { name: /Switch to (light|dark) mode/ })).toHaveCount(0)
     await expect(page.locator(".cin-landing")).toHaveCSS("color-scheme", "dark")
 
-    // Scroll the exact container observed by LandingHeader so the sticky CTA
-    // visibility test does not depend on which overflow container appears first.
-    const cta = page.getByRole("link", { name: "Start an investigation" }).first()
-    await page.locator(".assembly-landing-header").evaluate((header) => {
-      const scroller = header.closest(".overflow-y-auto")
+    // The homepage header exposes "Star on GitHub" instead of "Start an investigation",
+    // keeping it genuinely keyboard-focusable even while the header is transparent at the top.
+    const header = page.locator(".assembly-landing-header")
+    await expect(header).toHaveClass(/is-top/)
+    await expect(header.getByRole("link", { name: "Start an investigation" })).toHaveCount(0)
+
+    const githubCta = header.locator(".assembly-nav-github-cta")
+    await expect(githubCta).toHaveAttribute("href", ASSEMBLY_REPOSITORY)
+    await expect(githubCta).toHaveAttribute("target", "_blank")
+    await expect(githubCta).toHaveAttribute("rel", "noopener noreferrer")
+    await expect(githubCta).toHaveAttribute("aria-label", "Star Assembly on GitHub (opens in a new tab)")
+    await expect(githubCta).toHaveAttribute("tabindex", "0")
+    for (let i = 0; i < 10; i++) {
+      if (await githubCta.evaluate((el) => el === document.activeElement)) break
+      await page.keyboard.press("Tab")
+    }
+    await expect(githubCta).toBeFocused()
+    await expect(header).toHaveClass(/is-top/)
+    await expect(githubCta).toBeVisible()
+    await expect(header.locator(".assembly-landing-actions")).toHaveCSS("opacity", "1")
+
+    // Scroll the exact container observed by LandingHeader so the scrolled header reveals too.
+    await header.evaluate((el) => {
+      const scroller = el.closest(".overflow-y-auto")
       if (scroller instanceof HTMLElement) {
         scroller.scrollTo({ top: 200 })
       } else {
         window.scrollTo({ top: 200 })
       }
     })
-    await expect(cta).toBeVisible({ timeout: 10000 })
-    await cta.click()
+    await expect(header).toHaveClass(/is-scrolled/)
+    // Remove focus so :focus-within cannot mask a broken .is-scrolled reveal.
+    await githubCta.blur()
+    await expect(githubCta).not.toBeFocused()
+    await expect(githubCta).toBeVisible({ timeout: 10000 })
+    await expect(header.locator(".assembly-landing-actions")).toHaveCSS("opacity", "1")
+    await githubCta.click({ trial: true })
+
+    await setupLink.click()
     await expect(page).toHaveURL(/\/get-started$/)
     await expect(page.getByRole("heading", { name: /Run Assembly locally/i })).toBeVisible()
   })
@@ -390,6 +417,75 @@ test.describe("Assembly End-to-End flow (stateless)", () => {
     await expect(page.getByRole("button", { name: /^Import/ }).first()).toBeVisible()
   })
 
+
+  for (const [place, path, label, buttonName] of [
+    ["history page", "/history", "Import Assembly history JSON", "Import"],
+    ["sidebar", "/chat", "Import history JSON file", "Import history"],
+  ]) {
+    test(`importing from the ${place} asks first, and cancelling changes nothing`, async ({ page }) => {
+      const run = (id: string, question: string) => ({
+        id, question, answer: "Imported answer.", status: "completed", created_at: "2026-12-01T10:00:00.000Z", minutes: 5,
+      })
+      const choose = (name: string, content: string) =>
+        page.getByLabel(label).setInputFiles({ name, mimeType: "application/json", buffer: Buffer.from(content) })
+      const backup = JSON.stringify({ version: 1, history: [run("a", "First imported?"), run("b", "Second imported?")], usage: [] })
+      const imported = page.getByText("First imported?").first()
+      const dialog = page.getByRole("dialog", { name: "Import this history file?" })
+      const showRuns = async () => {
+        await expect(page.getByRole("button", { name: /^Import/ }).first()).toBeVisible({ timeout: 15000 })
+        // The sidebar's list is folded at first.
+        if (place === "sidebar") await page.locator("button[aria-expanded=false]", { hasText: "History" }).click()
+      }
+
+      // Records the size of everything that is read as text.
+      await page.addInitScript(() => {
+        const reads: number[] = []
+        const text = Blob.prototype.text
+        Blob.prototype.text = function () {
+          reads.push(this.size)
+          return text.call(this)
+        }
+        Object.assign(window, { reads })
+      })
+      await page.goto(path)
+      await showRuns()
+      // Shown once the page is interactive; a file chosen earlier is not noticed.
+      await expect(page.getByText(/No saved investigations|Nothing|No runs/i).first()).toBeVisible()
+      const button = page.getByRole("button", { name: buttonName, exact: true })
+      await button.focus()
+      await choose("history.json", backup)
+      await expect(dialog).toContainText("This file has 2 runs. 2 will be merged")
+      await dialog.getByRole("button", { name: "Cancel" }).click()
+      await expect(dialog).toHaveCount(0)
+      await expect(button).toBeFocused()
+      await page.reload()
+      await showRuns()
+      await expect(page.getByText(/No saved investigations|Nothing|No runs/i).first()).toBeVisible()
+      await expect(imported).toHaveCount(0)
+
+      const tooLarge = 6 * 1024 * 1024
+      await choose("large.json", JSON.stringify({ notes: "x".repeat(tooLarge) }))
+      await expect(page.getByText(/too large to import/)).toBeVisible()
+      await expect(dialog).toHaveCount(0)
+      const reads = await page.evaluate(() => (window as unknown as { reads: number[] }).reads)
+      expect(Math.max(...reads)).toBeLessThan(tooLarge)
+
+      await choose("history.json", "{nope")
+      await expect(page.getByText(/isn't valid JSON/)).toBeVisible()
+      await expect(dialog).toHaveCount(0)
+
+      // The same file can be chosen again.
+      await button.focus()
+      await choose("history.json", backup)
+      await dialog.getByRole("button", { name: "Import 2 runs" }).click()
+      await expect(page.getByText("2 runs added.")).toBeVisible()
+      await expect(button).toBeFocused()
+      await expect(imported).toBeVisible()
+      await page.reload()
+      await showRuns()
+      await expect(imported).toBeVisible()
+    })
+  }
 
   test("supported attachments show a removable chip before a run", async ({ page }) => {
     await page.goto("/chat")

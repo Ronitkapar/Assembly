@@ -586,6 +586,16 @@ async def test_synthesis_on_the_fallback_model_reports_both_attempts() -> None:
     assert result.input_tokens + result.output_tokens == 1030
 
 
+def test_parse_and_validate_rejects_model_supplied_failed_round() -> None:
+    """Models may not spoof failed_round carry-forward bookkeeping."""
+    from src.agents.base_agent import AgentValidationError
+
+    agent, _ = _solver_with(_valid_body())
+    reply = json.dumps({"position": "42", "confidence": 0.9, "failed_round": 1})
+    with pytest.raises(AgentValidationError, match="failed_round"):
+        agent._parse_and_validate(reply)
+
+
 # ── Key-leak scan (AGENTS.md section 5) ──────────────────────────────
 
 

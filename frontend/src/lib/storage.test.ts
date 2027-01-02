@@ -77,7 +77,7 @@ function setIndexedDB(
   }
   vi.stubGlobal("indexedDB", {
     open: () => {
-      const request: { result?: unknown; onsuccess?: () => void } = { result: { transaction } }
+      const request: { result?: unknown; onsuccess?: () => void } = { result: { transaction, close: () => {} } }
       queueMicrotask(() => request.onsuccess?.())
       return request
     },
@@ -114,6 +114,25 @@ describe("BrowserStorage lifecycle contracts", () => {
     await fresh.importJSON(backup)
     expect(await new BrowserStorage().getHistory("run-1")).toEqual(baseRecord)
     expect(await new BrowserStorage().getUsage()).toEqual([{ provider: "groq", model: "m1", count: 3, tokens: 99 }])
+  })
+
+  it("keeps which outdated quota limits a run used, through export and import", async () => {
+    const staleQuota = [{ provider_id: "groq", quota_last_verified: "2026-12-06" }]
+    const storage = new BrowserStorage()
+    await storage.saveHistory({ ...baseRecord, staleQuota })
+    const backup = await storage.exportJSON()
+    await storage.clearHistory()
+    await storage.importJSON(backup)
+    expect(await new BrowserStorage().getHistory("run-1")).toEqual({ ...baseRecord, staleQuota })
+
+    // Anything else in an imported file is dropped, and an empty list isn't stored.
+    const edited = JSON.parse(backup)
+    edited.history[0].staleQuota = [{ ...staleQuota[0], key: "sk-CANARY" }]
+    await storage.importJSON(JSON.stringify(edited))
+    expect(await storage.getHistory("run-1")).toEqual({ ...baseRecord, staleQuota })
+    edited.history[0].staleQuota = [{ provider_id: "groq", quota_last_verified: "soon" }]
+    await storage.importJSON(JSON.stringify(edited))
+    expect(await storage.getHistory("run-1")).toEqual(baseRecord)
   })
 
   it("represents a fresh profile as empty and exports a complete versioned shape", async () => {
@@ -664,6 +683,274 @@ describe("BrowserStorage lifecycle contracts", () => {
     expect(await store.listHistory()).toEqual([baseRecord])
   })
 
+  describe("import confirmation", () => {
+    const exported = (...history: object[]) => JSON.stringify({ version: 1, history, usage: [] })
+    const run = (id: string, extra: object = {}) => ({ ...baseRecord, id, ...extra })
+
+    it("reports what would change before writing anything", async () => {
+      const store = new BrowserStorage()
+      await store.saveHistory(run("replaced"))
+      await store.saveHistory(run("kept"))
+      const before = await store.exportJSON()
+      const confirm = vi.fn(async () => {
+        expect(await store.exportJSON()).toBe(before)
+        return true
+      })
+      const summary = { added: 1, replaced: 1, kept: 1, leftOut: 0, metricsRemoved: 0, usageLeftOut: 0 }
+      const file = exported(
+        run("new"), run("replaced", { answer: "Option B." }), run("kept", { answer: "", status: "running" }),
+      )
+      expect(await store.importJSON(file, confirm)).toEqual(summary)
+      expect(confirm.mock.calls).toEqual([[summary]])
+      expect(await store.getHistory("new")).not.toBeNull()
+      expect((await store.getHistory("replaced"))?.answer).toBe("Option B.")
+      expect((await store.getHistory("kept"))?.answer).toBe(baseRecord.answer)
+    })
+
+    it("changes nothing when it is declined", async () => {
+      const store = new BrowserStorage()
+      await store.saveHistory(run("saved"))
+      const before = await store.exportJSON()
+      expect(await store.importJSON(exported(run("new")), async () => false)).toBeNull()
+      expect(await store.exportJSON()).toBe(before)
+    })
+
+    it.each([
+      ["malformed JSON", "{nope", /valid JSON/],
+      ["an invalid record", exported(run("new"), { id: "broken" }), /invalid history record at row 2/],
+      ["another version", JSON.stringify({ version: 2, history: [], usage: [] }), /Unsupported/],
+    ])("rejects %s without asking", async (_name, text, message) => {
+      const store = new BrowserStorage()
+      await store.saveHistory(run("saved"))
+      const before = await store.exportJSON()
+      const confirm = vi.fn(async () => true)
+      await expect(store.importJSON(text, confirm)).rejects.toThrow(message)
+      expect(confirm).not.toHaveBeenCalled()
+      expect(await store.exportJSON()).toBe(before)
+    })
+
+    it("counts the runs beyond the limit and keeps every saved run", async () => {
+      const saved = Array.from({ length: 199 }, (_, i) => run(`saved-${i}`))
+      local.set("assembly:history", JSON.stringify(saved))
+      const store = new BrowserStorage()
+      const summary = { added: 1, replaced: 1, kept: 0, leftOut: 2, metricsRemoved: 0, usageLeftOut: 0 }
+      const file = exported(run("new-1"), run("new-2"), run("new-3"), run("saved-198"))
+      expect(await store.importJSON(file, async () => true)).toEqual(summary)
+      const ids = (await store.listHistory()).map((item) => item.id)
+      expect(ids).toHaveLength(200)
+      expect(ids).toEqual(expect.arrayContaining([...saved.map((item) => item.id), "new-1"]))
+    })
+
+    it("counts runs of a file that is itself over the limit", async () => {
+      const file = exported(...Array.from({ length: 203 }, (_, i) => run(`new-${i}`)))
+      const confirm = vi.fn(async () => true)
+      const summary = { added: 200, replaced: 0, kept: 0, leftOut: 3, metricsRemoved: 0, usageLeftOut: 0 }
+      expect(await new BrowserStorage().importJSON(file, confirm)).toEqual(summary)
+      expect(confirm.mock.calls).toEqual([[summary]])
+    })
+
+    it("reports when a full storage removes run metrics", async () => {
+      const store = new BrowserStorage()
+      await store.saveHistory(run("saved", { critiqueActivity: [] }))
+      const setItem = window.localStorage.setItem
+      window.localStorage.setItem = (key, value) => {
+        if (value.includes("critiqueActivity")) throw new DOMException("Full", "QuotaExceededError")
+        setItem(key, value)
+      }
+      expect(await store.importJSON(exported())).toEqual({
+        added: 0, replaced: 0, kept: 0, leftOut: 0, metricsRemoved: 1, usageLeftOut: 0,
+      })
+      expect(await store.getHistory("saved")).toEqual(run("saved"))
+    })
+
+    it.each([true, false])("asks before a full storage removes run metrics (accepted: %s)", async (accepted) => {
+      const store = new BrowserStorage()
+      await store.saveHistory(run("saved", { critiqueActivity: [] }))
+      const before = await store.exportJSON()
+      const setItem = window.localStorage.setItem
+      window.localStorage.setItem = (key, value) => {
+        if (value.includes("critiqueActivity")) throw new DOMException("Full", "QuotaExceededError")
+        setItem(key, value)
+      }
+      const full = { added: 1, replaced: 0, kept: 0, leftOut: 0, metricsRemoved: 0, usageLeftOut: 0 }
+      const reduced = { ...full, metricsRemoved: 1, usageLeftOut: 0 }
+      const confirm = vi.fn(async (summary: object) => {
+        expect(await store.exportJSON()).toBe(before)
+        return summary === confirm.mock.calls[0][0] || accepted
+      })
+      expect(await store.importJSON(exported(run("new")), confirm)).toEqual(accepted ? reduced : null)
+      expect(confirm.mock.calls).toEqual([[full], [reduced]])
+      if (accepted) expect(await store.getHistory("saved")).toEqual(run("saved"))
+      else expect(await store.exportJSON()).toBe(before)
+    })
+
+    it("asks again when even more run metrics have to be removed", async () => {
+      const store = new BrowserStorage()
+      await store.saveHistory(run("saved", { critiqueActivity: [] }))
+      // Over the size limit with the new run's metrics. Without them it fits,
+      // but the browser then has no room for the saved run's metrics either.
+      const encode = TextEncoder.prototype.encode
+      const spy = vi.spyOn(TextEncoder.prototype, "encode").mockImplementation(function (this: TextEncoder, text) {
+        const isBackup = text?.startsWith("{\n")
+        const tooLarge = isBackup && JSON.parse(text!).history.some((item: HistoryRecord) => item.id === "new" && item.critiqueActivity)
+        return tooLarge ? { byteLength: MAX_BACKUP_EXPORT_BYTES + 1 } as Uint8Array<ArrayBuffer> : encode.call(this, text)
+      })
+      const setItem = window.localStorage.setItem
+      window.localStorage.setItem = (key, value) => {
+        if (value.includes("critiqueActivity")) throw new DOMException("Full", "QuotaExceededError")
+        setItem(key, value)
+      }
+      const confirm = vi.fn(async () => true)
+      try {
+        await store.importJSON(exported(run("new", { critiqueActivity: [] })), confirm)
+      } finally {
+        spy.mockRestore()
+      }
+      const summary = { added: 1, replaced: 0, kept: 0, leftOut: 0 }
+      expect(confirm.mock.calls).toEqual([
+        [{ ...summary, metricsRemoved: 1, usageLeftOut: 0 }],
+        [{ ...summary, metricsRemoved: 2, usageLeftOut: 0 }],
+      ])
+    })
+
+    it("reports a failed rollback instead of asking again", async () => {
+      const store = new BrowserStorage()
+      await store.saveHistory(run("saved", { critiqueActivity: [] }))
+      const setItem = window.localStorage.setItem
+      const dispatchEvent = vi.fn()
+      Object.assign(window, { dispatchEvent })
+      let writes = 0
+      window.localStorage.setItem = (key, value) => {
+        // The history is written. Then the usage and the rollback both fail.
+        writes += 1
+        if (writes > 1) throw new DOMException("Full", "QuotaExceededError")
+        setItem(key, value)
+      }
+      const confirm = vi.fn(async () => true)
+      await expect(store.importJSON(exported(run("new")), confirm)).rejects.toThrow(/rollback could not be confirmed/)
+      expect(confirm).toHaveBeenCalledOnce()
+      // The lists show what is really saved now.
+      expect(dispatchEvent).toHaveBeenCalledOnce()
+    })
+
+    it("does not overwrite usage that is saved during an import", async () => {
+      const usage = [{ provider: "groq", model: "newer", count: 9, tokens: 90 }]
+      const values = new Map<string, unknown>()
+      setIndexedDB(values, { rejectsWrite: () => false })
+      const store = new BrowserStorage()
+      let saving: Promise<void> | undefined
+      const get = values.get.bind(values)
+      values.get = (key) => {
+        // A run ends right after the import has read the usage.
+        if (key === "usage") saving ??= store.setUsage(usage)
+        return get(key)
+      }
+      await store.importJSON(exported(run("new")))
+      await saving
+      expect(await store.getUsage()).toEqual(usage)
+    })
+
+    it("asks again when the history changed while the question was open", async () => {
+      const store = new BrowserStorage()
+      const confirm = vi.fn(async () => {
+        // The run finishes and is saved while the first question is open.
+        if (confirm.mock.calls.length === 1) await store.saveHistory(run("new"))
+        return true
+      })
+      await store.importJSON(exported(run("new")), confirm)
+      expect(confirm.mock.calls).toEqual([
+        [{ added: 1, replaced: 0, kept: 0, leftOut: 0, metricsRemoved: 0, usageLeftOut: 0 }],
+        [{ added: 0, replaced: 1, kept: 0, leftOut: 0, metricsRemoved: 0, usageLeftOut: 0 }],
+      ])
+    })
+
+    it("asks again when other runs are affected, even if the counts are the same", async () => {
+      const store = new BrowserStorage()
+      await store.saveHistory(run("a"))
+      const confirm = vi.fn(async () => {
+        if (confirm.mock.calls.length === 1) {
+          await store.deleteHistory("a")
+          await store.saveHistory(run("b"))
+        }
+        return true
+      })
+      await store.importJSON(exported(run("a"), run("b")), confirm)
+      const summary = { added: 1, replaced: 1, kept: 0, leftOut: 0, metricsRemoved: 0, usageLeftOut: 0 }
+      expect(confirm.mock.calls).toEqual([[summary], [summary]])
+    })
+
+    it.each([true, false])("asks again when a run it replaces gets a newer answer (accepted: %s)", async (accepted) => {
+      const store = new BrowserStorage()
+      await store.saveHistory(run("a", { answer: "", status: "running" }))
+      const confirm = vi.fn(async () => {
+        if (confirm.mock.calls.length > 1) return accepted
+        await store.saveHistory(run("a", { answer: "Newer answer." }))
+        return true
+      })
+      await store.importJSON(exported(run("a", { answer: "Answer in the file." })), confirm)
+      expect(confirm).toHaveBeenCalledTimes(2)
+      expect((await store.getHistory("a"))?.answer).toBe(accepted ? "Answer in the file." : "Newer answer.")
+    })
+
+    it("asks once when a saved run has an activity entry without a time", async () => {
+      local.set("assembly:history", JSON.stringify([run("a", { feed: [{ id: "f", message: "Started", type: "info" }] })]))
+      const store = new BrowserStorage()
+      const confirm = vi.fn(async () => {
+        // The clock moves on while the question is open.
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        return confirm.mock.calls.length < 3
+      })
+      expect(await store.importJSON(exported(run("a")), confirm)).not.toBeNull()
+      expect(confirm).toHaveBeenCalledOnce()
+    })
+
+    it("reads a saved run the same way every time", async () => {
+      local.set("assembly:history", JSON.stringify([run("a", { feed: [{ id: "f", message: "Started", type: "info" }] })]))
+      const feed = (await new BrowserStorage().getHistory("a"))?.feed
+      expect(feed).toEqual([{ id: "f", message: "Started", type: "info", timestamp: baseRecord.created_at }])
+    })
+
+    it("does not ask again when only other runs change", async () => {
+      const store = new BrowserStorage()
+      await store.saveHistory(run("a"))
+      const confirm = vi.fn(async () => {
+        await store.saveHistory(run("other"))
+        return true
+      })
+      await store.importJSON(exported(run("a", { answer: "Answer in the file." })), confirm)
+      expect(confirm).toHaveBeenCalledOnce()
+      expect(await store.getHistory("other")).toEqual(run("other"))
+    })
+
+    it("counts the usage totals that do not fit", async () => {
+      const usage = (model: string, count: number) => ({ provider: "groq", model, count, tokens: count })
+      const store = new BrowserStorage()
+      await store.setUsage(Array.from({ length: 199 }, (_, i) => usage(`saved-${i}`, 1)))
+      const file = JSON.stringify({
+        version: 1, history: [],
+        usage: [usage("saved-0", 5), ...Array.from({ length: 203 }, (_, i) => usage(`new-${i}`, 1))],
+      })
+      const confirm = vi.fn(async () => true)
+      const summary = { added: 0, replaced: 0, kept: 0, leftOut: 0, metricsRemoved: 0, usageLeftOut: 202 }
+      expect(await store.importJSON(file, confirm)).toEqual(summary)
+      expect(confirm.mock.calls).toEqual([[summary]])
+      const saved = await store.getUsage()
+      expect(saved).toHaveLength(200)
+      expect(saved[0]).toEqual(usage("saved-0", 5))
+      expect(saved[199]).toEqual(usage("new-0", 1))
+    })
+
+    it("keeps the saved history when the write fails after confirming", async () => {
+      const store = new BrowserStorage()
+      await store.saveHistory(run("saved"))
+      const before = local.get("assembly:history")
+      setLocalStorage({ full: true })
+      // Nothing was written, so there is nothing to roll back or to warn about.
+      await expect(store.importJSON(exported(run("new")), async () => true)).rejects.toThrow(/unavailable or full/)
+      expect(local.get("assembly:history")).toBe(before)
+    })
+  })
+
   it("measures the history once when it fits", async () => {
     const store = new BrowserStorage()
     const encode = vi.spyOn(TextEncoder.prototype, "encode")
@@ -809,6 +1096,13 @@ describe("BrowserStorage lifecycle contracts", () => {
     })
   })
 
+  it("lists a run whose save has only just started", async () => {
+    const store = new BrowserStorage()
+    const saving = store.saveHistory({ ...baseRecord, answer: "", status: "running" })
+    expect((await store.listHistory()).map((item) => item.id)).toEqual([baseRecord.id])
+    await saving
+  })
+
   it("serializes concurrent saveHistory mutations without dropping updates", async () => {
     const store = new BrowserStorage()
     const createdAt = new Date().toISOString()
@@ -833,5 +1127,548 @@ describe("BrowserStorage lifecycle contracts", () => {
 
     const all = await store.listHistory()
     expect(all.map((item) => item.id).sort()).toEqual(["concurrent-1", "concurrent-2"])
+  })
+
+  it("remaps claim assessment citation numbers when malformed sources are removed", async () => {
+    const store = new BrowserStorage()
+    await store.saveHistory({
+      ...baseRecord,
+      id: "aligned-sources",
+      sources: [
+        { id: "bad", url: "javascript:alert(1)", title: "Bad" },
+        { id: "s2", url: "https://alpha.example/doc", title: "Alpha" },
+        { id: "s3", url: "https://beta.example/doc", title: "Beta" },
+      ],
+      claimAssessments: [
+        {
+          claim_id: "claim-1",
+          claim: "Removed source claim",
+          source_id: "pool-1",
+          citation_number: 1,
+          status: "not_assessed",
+          reason: "Unsafe URL.",
+          corroborated: false,
+        },
+        {
+          claim_id: "claim-2",
+          claim: "Supported claim",
+          source_id: "pool-2",
+          citation_number: 2,
+          status: "supported",
+          reason: "Alpha confirms.",
+          corroborated: false,
+        },
+        {
+          claim_id: "claim-3",
+          claim: "Contradicted claim",
+          source_id: "pool-3",
+          citation_number: 3,
+          status: "contradicted",
+          reason: "Beta contradicts.",
+          corroborated: false,
+        },
+      ],
+    })
+
+    const saved = await store.getHistory("aligned-sources")
+    expect(saved?.sources?.map((s) => s.url)).toEqual([
+      "https://alpha.example/doc",
+      "https://beta.example/doc",
+    ])
+    expect(saved?.claimAssessments).toEqual([
+      {
+        claim_id: "claim-2",
+        claim: "Supported claim",
+        source_id: "pool-2",
+        citation_number: 1,
+        status: "supported",
+        reason: "Alpha confirms.",
+        corroborated: false,
+      },
+      {
+        claim_id: "claim-3",
+        claim: "Contradicted claim",
+        source_id: "pool-3",
+        citation_number: 2,
+        status: "contradicted",
+        reason: "Beta contradicts.",
+        corroborated: false,
+      },
+    ])
+  })
+
+  it("preserves existing Phase 3 verification and claimAssessments when merging an older-format backup", async () => {
+    const store = new BrowserStorage()
+    const phase3Verification = {
+      agents: 3,
+      sources_cited: 1,
+      sources_verified: 1,
+      claims_supported: 1,
+      claims_contradicted: 0,
+      claims_insufficient: 0,
+      claims_not_assessed: 0,
+      claims_corroborated: 0,
+    }
+    const phase3Assessments = [
+      {
+        claim_id: "claim-1",
+        claim: "Verified fact",
+        source_id: "pool-1",
+        citation_number: 1,
+        status: "supported" as const,
+        reason: "Confirmed by source.",
+        corroborated: false,
+      },
+    ]
+    await store.saveHistory({
+      ...baseRecord,
+      sources: [{ id: "s1", url: "https://alpha.example/doc", title: "Alpha" }],
+      verification: phase3Verification,
+      claimAssessments: phase3Assessments,
+    })
+
+    const legacyBackup = JSON.stringify({
+      version: 1,
+      history: [
+        {
+          ...baseRecord,
+          sources: [{ id: "s1", url: "https://alpha.example/doc", title: "Alpha" }],
+          verification: { agents: 3, sources_verified: 0 },
+        },
+      ],
+      usage: [],
+    })
+
+    await store.importJSON(legacyBackup)
+    const merged = await store.getHistory("run-1")
+    expect(merged?.verification).toEqual(phase3Verification)
+    expect(merged?.claimAssessments).toEqual(phase3Assessments)
+  })
+
+  it("does not restore stored assessments when an imported backup has a different source list", async () => {
+    const store = new BrowserStorage()
+    await store.saveHistory({
+      ...baseRecord,
+      id: "mismatched-sources",
+      sources: [
+        { id: "s1", url: "https://alpha.example/doc", title: "Alpha" },
+        { id: "s2", url: "https://beta.example/doc", title: "Beta" },
+      ],
+      verification: {
+        agents: 3,
+        sources_cited: 2,
+        sources_verified: 1,
+        sources_contradicted: 1,
+        claims_supported: 1,
+        claims_contradicted: 1,
+      },
+      claimAssessments: [
+        {
+          claim_id: "claim-1",
+          claim: "Supported on Alpha",
+          source_id: "pool-1",
+          citation_number: 1,
+          status: "supported",
+          reason: "Alpha confirms.",
+          corroborated: false,
+        },
+        {
+          claim_id: "claim-2",
+          claim: "Contradicted on Beta",
+          source_id: "pool-2",
+          citation_number: 2,
+          status: "contradicted",
+          reason: "Beta contradicts.",
+          corroborated: false,
+        },
+      ],
+    })
+
+    const mismatchedBackup = JSON.stringify({
+      version: 1,
+      history: [
+        {
+          ...baseRecord,
+          id: "mismatched-sources",
+          sources: [{ id: "s2", url: "https://beta.example/doc", title: "Beta" }],
+          verification: { agents: 3, sources_verified: 0 },
+        },
+      ],
+      usage: [],
+    })
+
+    await store.importJSON(mismatchedBackup)
+    const merged = await store.getHistory("mismatched-sources")
+    expect(merged?.sources?.map((s) => s.url)).toEqual(["https://beta.example/doc"])
+    expect(merged?.claimAssessments).toBeUndefined()
+    expect(merged?.verification).toEqual({ agents: 3, sources_verified: 0 })
+  })
+
+  it("applies the 100-row assessment bound after filtering assessments for removed malformed sources", async () => {
+    const store = new BrowserStorage()
+    const removedRows = Array.from({ length: 60 }, (_, idx) => ({
+      claim_id: `removed-${idx + 1}`,
+      claim: `Removed ${idx + 1}`,
+      source_id: "pool-1",
+      citation_number: 1,
+      status: "contradicted" as const,
+      reason: "Points to malformed source.",
+      corroborated: false,
+    }))
+    const keptRows = Array.from({ length: 50 }, (_, idx) => ({
+      claim_id: `kept-${idx + 1}`,
+      claim: `Kept ${idx + 1}`,
+      source_id: "pool-2",
+      citation_number: 2,
+      status: "supported" as const,
+      reason: "Confirmed by valid source.",
+      corroborated: false,
+    }))
+
+    await store.saveHistory({
+      ...baseRecord,
+      id: "bound-after-filter",
+      sources: [
+        { id: "bad", url: "javascript:alert(1)", title: "Bad" },
+        { id: "good", url: "https://alpha.example/doc", title: "Alpha" },
+      ],
+      claimAssessments: [...removedRows, ...keptRows],
+    })
+
+    const saved = await store.getHistory("bound-after-filter")
+    expect(saved?.sources?.map((s) => s.url)).toEqual(["https://alpha.example/doc"])
+    expect(saved?.claimAssessments).toHaveLength(50)
+    expect(saved?.claimAssessments?.every((a) => a.citation_number === 1 && a.status === "supported")).toBe(true)
+  })
+
+  it("does not pair stored assessments with a backup whose Phase 3 verification counts disagree", async () => {
+    const store = new BrowserStorage()
+    await store.saveHistory({
+      ...baseRecord,
+      id: "conflicting-summary",
+      sources: [{ id: "s1", url: "https://alpha.example/doc", title: "Alpha" }],
+      verification: {
+        agents: 3,
+        sources_cited: 1,
+        sources_verified: 0,
+        sources_contradicted: 1,
+        claims_supported: 0,
+        claims_contradicted: 1,
+        claims_insufficient: 0,
+        claims_not_assessed: 0,
+        claims_corroborated: 0,
+      },
+      claimAssessments: [
+        {
+          claim_id: "claim-1",
+          claim: "Contested fact",
+          source_id: "pool-1",
+          citation_number: 1,
+          status: "contradicted",
+          reason: "Alpha contradicts the claim.",
+          corroborated: false,
+        },
+      ],
+    })
+
+    const conflictingBackup = JSON.stringify({
+      version: 1,
+      history: [
+        {
+          ...baseRecord,
+          id: "conflicting-summary",
+          sources: [{ id: "s1", url: "https://alpha.example/doc", title: "Alpha" }],
+          verification: {
+            agents: 3,
+            sources_cited: 1,
+            sources_verified: 1,
+            sources_contradicted: 0,
+            claims_supported: 1,
+            claims_contradicted: 0,
+            claims_insufficient: 0,
+            claims_not_assessed: 0,
+            claims_corroborated: 0,
+          },
+        },
+      ],
+      usage: [],
+    })
+
+    await store.importJSON(conflictingBackup)
+    const merged = await store.getHistory("conflicting-summary")
+    expect(merged?.verification?.claims_supported).toBe(1)
+    expect(merged?.claimAssessments).toBeUndefined()
+  })
+
+  it("reconciles verification totals when source normalization removes invalid sources", async () => {
+    const store = new BrowserStorage()
+    await store.saveHistory({
+      ...baseRecord,
+      id: "reconcile-filtered-sources",
+      sources: [
+        { id: "bad", url: "javascript:alert(1)", title: "Bad" },
+        { id: "good", url: "https://beta.example/doc", title: "Beta" },
+      ],
+      verification: {
+        agents: 3,
+        sources_cited: 2,
+        sources_verified: 1,
+        sources_contradicted: 0,
+        claims_supported: 1,
+        claims_contradicted: 0,
+        claims_insufficient: 0,
+        claims_not_assessed: 1,
+        claims_corroborated: 0,
+      },
+      claimAssessments: [
+        {
+          claim_id: "claim-1",
+          claim: "Claim on invalid source",
+          source_id: "pool-1",
+          citation_number: 1,
+          status: "supported",
+          reason: "Invalid source.",
+          corroborated: false,
+        },
+        {
+          claim_id: "claim-2",
+          claim: "Unassessed claim on valid source",
+          source_id: "pool-2",
+          citation_number: 2,
+          status: "not_assessed",
+          reason: "Not assessed.",
+          corroborated: false,
+        },
+      ],
+    })
+
+    const saved = await store.getHistory("reconcile-filtered-sources")
+    expect(saved?.sources?.map((s) => s.url)).toEqual(["https://beta.example/doc"])
+    expect(saved?.verification?.sources_cited).toBe(1)
+    expect(saved?.verification?.sources_verified).toBe(0)
+    expect(saved?.verification?.claims_supported).toBe(0)
+    expect(saved?.verification?.claims_not_assessed).toBe(1)
+  })
+
+  it("clears corroboration flags and counts when source filtering removes a corroborating domain", async () => {
+    const store = new BrowserStorage()
+    const oversizedUrl = `https://beta.example/${"a".repeat(2060)}`
+    await store.saveHistory({
+      ...baseRecord,
+      id: "reconcile-corroboration",
+      sources: [
+        { id: "s1", url: "https://alpha.example/doc", title: "Alpha" },
+        { id: "s2", url: oversizedUrl, title: "Oversized Beta" },
+      ],
+      verification: {
+        agents: 3,
+        sources_cited: 2,
+        sources_verified: 2,
+        sources_contradicted: 0,
+        claims_supported: 2,
+        claims_contradicted: 0,
+        claims_insufficient: 0,
+        claims_not_assessed: 0,
+        claims_corroborated: 1,
+      },
+      claimAssessments: [
+        {
+          claim_id: "claim-1",
+          claim: "Corroborated fact",
+          source_id: "pool-1",
+          citation_number: 1,
+          status: "supported",
+          reason: "Alpha confirms.",
+          corroborated: true,
+        },
+        {
+          claim_id: "claim-1",
+          claim: "Corroborated fact",
+          source_id: "pool-2",
+          citation_number: 2,
+          status: "supported",
+          reason: "Beta confirms.",
+          corroborated: true,
+        },
+      ],
+    })
+
+    const saved = await store.getHistory("reconcile-corroboration")
+    expect(saved?.sources?.map((s) => s.url)).toEqual(["https://alpha.example/doc"])
+    expect(saved?.claimAssessments).toHaveLength(1)
+    expect(saved?.claimAssessments?.[0]?.corroborated).toBe(false)
+    expect(saved?.verification?.sources_cited).toBe(1)
+    expect(saved?.verification?.sources_verified).toBe(1)
+    expect(saved?.verification?.claims_corroborated).toBe(0)
+  })
+
+  it("does not treat sibling subdomains as independent domains after filtering the independent source", async () => {
+    const store = new BrowserStorage()
+    const oversizedIndependentUrl = `https://independent.org/${"a".repeat(2060)}`
+    await store.saveHistory({
+      ...baseRecord,
+      id: "reconcile-sibling-subdomains",
+      sources: [
+        { id: "s1", url: "https://a.example.com/doc1", title: "Subdomain A" },
+        { id: "s2", url: "https://b.example.com/doc2", title: "Subdomain B" },
+        { id: "s3", url: oversizedIndependentUrl, title: "Oversized Independent" },
+      ],
+      verification: {
+        agents: 3,
+        sources_cited: 3,
+        sources_verified: 3,
+        sources_contradicted: 0,
+        claims_supported: 3,
+        claims_contradicted: 0,
+        claims_insufficient: 0,
+        claims_not_assessed: 0,
+        claims_corroborated: 1,
+      },
+      claimAssessments: [
+        {
+          claim_id: "claim-1",
+          claim: "Corroborated fact",
+          source_id: "pool-1",
+          citation_number: 1,
+          status: "supported",
+          reason: "Subdomain A confirms.",
+          corroborated: true,
+        },
+        {
+          claim_id: "claim-1",
+          claim: "Corroborated fact",
+          source_id: "pool-2",
+          citation_number: 2,
+          status: "supported",
+          reason: "Subdomain B confirms.",
+          corroborated: true,
+        },
+        {
+          claim_id: "claim-1",
+          claim: "Corroborated fact",
+          source_id: "pool-3",
+          citation_number: 3,
+          status: "supported",
+          reason: "Independent source confirms.",
+          corroborated: true,
+        },
+      ],
+    })
+
+    const saved = await store.getHistory("reconcile-sibling-subdomains")
+    expect(saved?.sources?.map((s) => s.url)).toEqual([
+      "https://a.example.com/doc1",
+      "https://b.example.com/doc2",
+    ])
+    expect(saved?.claimAssessments).toHaveLength(2)
+    expect(saved?.claimAssessments?.every((a) => a.corroborated === false)).toBe(true)
+    expect(saved?.verification?.sources_cited).toBe(2)
+    expect(saved?.verification?.sources_verified).toBe(2)
+    expect(saved?.verification?.claims_corroborated).toBe(0)
+  })
+
+  it("does not restore stored verification counts onto a backup that already supplies its own assessments", async () => {
+    const store = new BrowserStorage()
+    await store.saveHistory({
+      ...baseRecord,
+      id: "backup-assessments-only",
+      sources: [{ id: "s1", url: "https://alpha.example/doc", title: "Alpha" }],
+      verification: {
+        agents: 3,
+        sources_cited: 1,
+        sources_verified: 0,
+        sources_contradicted: 1,
+        claims_supported: 0,
+        claims_contradicted: 1,
+      },
+      claimAssessments: [
+        {
+          claim_id: "claim-1",
+          claim: "Contested fact",
+          source_id: "pool-1",
+          citation_number: 1,
+          status: "contradicted",
+          reason: "Contradicted.",
+          corroborated: false,
+        },
+      ],
+    })
+
+    const assessmentsOnlyBackup = JSON.stringify({
+      version: 1,
+      history: [
+        {
+          ...baseRecord,
+          id: "backup-assessments-only",
+          sources: [{ id: "s1", url: "https://alpha.example/doc", title: "Alpha" }],
+          claimAssessments: [
+            {
+              claim_id: "claim-1",
+              claim: "Supported fact",
+              source_id: "pool-1",
+              citation_number: 1,
+              status: "supported",
+              reason: "Confirmed by Alpha.",
+              corroborated: false,
+            },
+          ],
+        },
+      ],
+      usage: [],
+    })
+
+    await store.importJSON(assessmentsOnlyBackup)
+    const merged = await store.getHistory("backup-assessments-only")
+    expect(merged?.claimAssessments?.[0]?.status).toBe("supported")
+    expect(merged?.verification).toBeUndefined()
+  })
+
+  it("treats partial Phase 3 source-level contradiction summaries as recorded evidence on backup merge", async () => {
+    const store = new BrowserStorage()
+    await store.saveHistory({
+      ...baseRecord,
+      id: "partial-source-contradiction",
+      sources: [{ id: "s1", url: "https://alpha.example/doc", title: "Alpha" }],
+      verification: {
+        agents: 3,
+        sources_cited: 1,
+        sources_verified: 1,
+        sources_contradicted: 0,
+        claims_supported: 1,
+        claims_contradicted: 0,
+      },
+      claimAssessments: [
+        {
+          claim_id: "claim-1",
+          claim: "Supported fact",
+          source_id: "pool-1",
+          citation_number: 1,
+          status: "supported",
+          reason: "Confirmed by Alpha.",
+          corroborated: false,
+        },
+      ],
+    })
+
+    const partialBackup = JSON.stringify({
+      version: 1,
+      history: [
+        {
+          ...baseRecord,
+          id: "partial-source-contradiction",
+          sources: [{ id: "s1", url: "https://alpha.example/doc", title: "Alpha" }],
+          verification: {
+            agents: 3,
+            sources_contradicted: 1,
+          },
+        },
+      ],
+      usage: [],
+    })
+
+    await store.importJSON(partialBackup)
+    const merged = await store.getHistory("partial-source-contradiction")
+    expect(merged?.verification).toEqual({ agents: 3, sources_contradicted: 1 })
+    expect(merged?.claimAssessments).toBeUndefined()
   })
 })

@@ -250,6 +250,46 @@ describe("desktop-auth trust boundary", () => {
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ["sends the run after it", () => undefined, "stop here", 1],
+    ["sends nothing if it throws", () => { throw new Error("keys are locked") }, "keys are locked", 0],
+  ])("calls beforeSend once a run has its ticket, and %s", async (_case, work, reason, requests) => {
+    window.ASSEMBLY_APP_MODE = "desktop"
+    let resolveTicket!: (value: unknown) => void
+    attachTauriInvoke(vi.fn(() => new Promise((resolve) => { resolveTicket = resolve })))
+    const fetchSpy = vi.fn().mockRejectedValue(new Error("stop here"))
+    globalThis.fetch = fetchSpy as unknown as typeof fetch
+    const requestsBefore: number[] = []
+
+    const runPromise = ApiClient.startRunStream(
+      {
+        question: "Test?",
+        minutes: 3,
+        confirmedTier: 1,
+        providerKeys: {},
+        selection: { selected: [], pins: {} },
+        usage: [],
+        beforeSend: () => {
+          requestsBefore.push(fetchSpy.mock.calls.length)
+          work()
+        },
+      },
+      () => {}
+    )
+    await Promise.resolve()
+    expect(requestsBefore).toEqual([])
+
+    resolveTicket({
+      ticket: "run-ticket-000000000000000000000000",
+      expires_in: 30,
+      scope: "run_stream",
+      api_url: "http://127.0.0.1:45123",
+    })
+    await expect(runPromise).rejects.toThrow(reason)
+    expect(requestsBefore).toEqual([0])
+    expect(fetchSpy).toHaveBeenCalledTimes(requests)
+  })
+
   it("rejects non-loopback backend URLs from IPC", async () => {
     window.ASSEMBLY_APP_MODE = "desktop"
     attachTauriInvoke(
@@ -328,6 +368,39 @@ describe("desktop-auth trust boundary", () => {
     await expect(desktopBackendRequest({ op: "catalog" })).rejects.toThrow(
       "API Error: 401 Unauthorized X-Assembly-Token: ***"
     )
+  })
+
+  it("shows the backend's explanation and turns a plain Rust error into an Error", async () => {
+    window.ASSEMBLY_APP_MODE = "desktop"
+    attachTauriInvoke(
+      vi.fn()
+        .mockResolvedValueOnce({ status: 503, status_text: "Service Unavailable", body: '{"detail":"The OS keyring is locked."}' })
+        // A validation error can repeat the request, so only a plain sentence is shown.
+        .mockResolvedValueOnce({ status: 422, status_text: "Unprocessable Entity", body: '{"detail":[{"input":"gsk_canary"}]}' })
+        .mockRejectedValueOnce("Desktop backend is not running."),
+    )
+    await expect(desktopBackendRequest({ op: "keys_list" })).rejects.toThrow(
+      new Error("API Error: 503 Service Unavailable. The OS keyring is locked."),
+    )
+    await expect(desktopBackendRequest({ op: "keys_list" })).rejects.toThrow(new Error("API Error: 422 Unprocessable Entity"))
+    await expect(desktopBackendRequest({ op: "keys_list" })).rejects.toThrow(new Error("Desktop backend is not running."))
+  })
+
+  it("asks for the saved search key without sending any key", async () => {
+    window.ASSEMBLY_APP_MODE = "desktop"
+    attachTauriInvoke(vi.fn().mockResolvedValue({ ticket: "t", expires_in: 30, scope: "run_stream", api_url: "http://127.0.0.1:45123" }))
+    const fetchMock = vi.fn().mockResolvedValue(new Response("{}", { status: 503 }))
+    globalThis.fetch = fetchMock
+    const run = (useSavedSearchKey: boolean) => ApiClient.startRunStream(
+      { question: "q", minutes: 3, confirmedTier: 3, providerKeys: {}, useSavedSearchKey, selection: { selected: [], pins: {} }, usage: [] },
+      () => {},
+    ).catch(() => undefined)
+    await run(true)
+    await run(false)
+    const [asked, plain] = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body))
+    expect(asked).toMatchObject({ provider_keys: {}, use_saved_search_key: true })
+    expect(asked).not.toHaveProperty("search_keys")
+    expect(plain).not.toHaveProperty("use_saved_search_key")
   })
 
   it("keeps getDesktopBackendDisplayUrl read-only without populating streaming URL cache", async () => {
